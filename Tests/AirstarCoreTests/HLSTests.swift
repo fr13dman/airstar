@@ -143,6 +143,32 @@ struct HLSPackagerIntegrationTests {
         await packager.cleanup()
     }
 
+    @Test func seekRestartKeepsCopiedVideoAndTranscodedAudioAligned() async throws {
+        let dir = try TestMedia.makeDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let tools = try #require(TestMedia.tools)
+        let input = try await TestMedia.h264TwoAudioTracks(in: dir)
+        let info = try await MediaProbe.probe(input, tools: tools)
+        let plan = try TranscodePlanner.plan(for: info, capabilities: .local)
+        #expect(plan.videoAction == .copy(tagAsHVC1: false))
+        #expect(plan.audioAction == .transcodeAAC(channels: 2, bitrateKbps: 192))
+
+        let packager = try HLSPackager(input: input, tools: tools, root: dir.appendingPathComponent("hls"))
+        let generation = try await packager.start(plan: plan, at: 6)
+        try await waitForCompletion(packager)
+
+        let times = try await firstPacketPTS(
+            playlist: generation.directory.appendingPathComponent(HLSPackager.playlistName),
+            ffprobe: tools.ffprobe
+        )
+        let delta = times.audio - times.video
+        #expect(
+            abs(delta) < 0.15,
+            "audio started \(delta)s after video; pause/seek will look like A/V lag"
+        )
+        await packager.cleanup()
+    }
+
     @Test func transcodesVP9WithVideoToolbox() async throws {
         let dir = try TestMedia.makeDirectory()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -282,5 +308,25 @@ struct HLSPackagerIntegrationTests {
             try await Task.sleep(nanoseconds: 100_000_000)
         }
         Issue.record("packager did not finish in time")
+    }
+
+    private func firstPacketPTS(playlist: URL, ffprobe: URL) async throws -> (video: Double, audio: Double) {
+        let result = try await ProcessRunner.run(ffprobe, arguments: [
+            "-v", "error",
+            "-show_entries", "packet=stream_index,pts_time",
+            "-of", "csv=p=0",
+            playlist.path,
+        ])
+        #expect(result.status == 0)
+        var video: Double?
+        var audio: Double?
+        for line in String(decoding: result.stdout, as: UTF8.self).split(separator: "\n") {
+            let parts = line.split(separator: ",")
+            guard parts.count >= 2, let index = Int(parts[0]), let pts = Double(parts[1]) else { continue }
+            if index == 0, video == nil { video = pts }
+            if index == 1, audio == nil { audio = pts }
+            if video != nil, audio != nil { break }
+        }
+        return (try #require(video), try #require(audio))
     }
 }

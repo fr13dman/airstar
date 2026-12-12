@@ -174,7 +174,9 @@ public actor PlaybackController {
         show("\(target.displayName) ignored the seek; restarting at \(StatusFormatter.time(check.target))…")
         state = state.applying(.seekBegan)
         do {
-            try await begin(at: check.target)
+            try await withConnectionRecovery {
+                try await begin(at: check.target)
+            }
         } catch {
             state = state.applying(.failed(error.localizedDescription))
         }
@@ -210,9 +212,7 @@ public actor PlaybackController {
         guard let url = server.url(for: generation.playlistPath, host: urlHost) else {
             throw AirstarError.playbackFailed("HTTP server is not running")
         }
-        try await withConnectionRecovery {
-            try await target.load(url: url, segmentFormat: generation.plan.segmentFormat)
-        }
+        try await target.load(url: url, segmentFormat: generation.plan.segmentFormat)
         position = offset
         sawPlayback = false
         seekCheck = nil
@@ -232,7 +232,9 @@ public actor PlaybackController {
             state = state.applying(.resumed)
         case .ended:
             state = state.applying(.prepare)
-            try await begin(at: 0)
+            try await withConnectionRecovery {
+                try await begin(at: 0)
+            }
         default:
             break
         }
@@ -269,7 +271,7 @@ public actor PlaybackController {
         }
     }
 
-    /// Retries a command once after restoring a dropped Cast or AirPlay control connection.
+    /// Retries a command once after `target.recover()`. Targets do not retry themselves.
     private func withConnectionRecovery(_ operation: () async throws -> Void) async throws {
         do {
             try await operation()
@@ -314,7 +316,9 @@ public actor PlaybackController {
         )
         show("Audio \(next.label)")
         state = state.applying(.seekBegan)
-        try await begin(at: position)
+        try await withConnectionRecovery {
+            try await begin(at: position)
+        }
     }
 
     private func cycleSubtitle() async throws {
@@ -339,7 +343,9 @@ public actor PlaybackController {
         )
         show(message)
         state = state.applying(.seekBegan)
-        try await begin(at: position)
+        try await withConnectionRecovery {
+            try await begin(at: position)
+        }
     }
 
     private func show(_ text: String) {

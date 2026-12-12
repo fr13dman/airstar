@@ -305,6 +305,8 @@ import Testing
         receiver.dropConnections()
         try await Task.sleep(nanoseconds: 300_000_000)
 
+        await #expect(throws: AirstarError.self) { try await target.seek(to: 8) }
+        try await target.recover()
         try await target.seek(to: 8)
         let status = try await target.status()
         #expect(status.position == 8)
@@ -325,6 +327,8 @@ import Testing
         receiver.sendClose()
         try await Task.sleep(nanoseconds: 200_000_000)
 
+        await #expect(throws: AirstarError.self) { try await target.seek(to: 15) }
+        try await target.recover()
         try await target.seek(to: 15)
         #expect(try await target.status().position == 15)
         #expect(receiver.types(in: CastNamespace.receiver).filter { $0 == "LAUNCH" }.count >= 2)

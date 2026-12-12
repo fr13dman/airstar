@@ -16,41 +16,25 @@ public final class CastTarget: PlaybackTarget {
     }
 
     public func load(url: URL, segmentFormat: SegmentFormat) async throws {
-        try await withRecovery {
-            if launchState.needsLaunch() {
-                try await client.launch()
-            }
-            try await client.load(
-                url: url, segmentFormat: segmentFormat, title: title, duration: duration
-            )
+        if launchState.needsLaunch() {
+            try await client.launch()
         }
+        try await client.load(
+            url: url, segmentFormat: segmentFormat, title: title, duration: duration
+        )
     }
 
-    public func play() async throws { try await withRecovery { try await client.play() } }
-    public func pause() async throws { try await withRecovery { try await client.pause() } }
-    public func seek(to seconds: Double) async throws { try await withRecovery { try await client.seek(to: seconds) } }
+    public func play() async throws { try await client.play() }
+    public func pause() async throws { try await client.pause() }
+    public func seek(to seconds: Double) async throws { try await client.seek(to: seconds) }
 
     public func setVolume(_ fraction: Double) async throws -> Bool {
-        try await withRecovery { try await client.setVolume(fraction) }
+        try await client.setVolume(fraction)
         return true
     }
 
     public func status() async throws -> TargetStatus {
-        var status = CastMediaStatus()
-        try await withRecovery {
-            status = try await client.status()
-        }
-        return Self.targetStatus(from: status)
-    }
-
-    private func withRecovery(_ operation: () async throws -> Void) async throws {
-        do {
-            try await operation()
-        } catch {
-            guard let error = error as? AirstarError, case .connectionFailed = error else { throw error }
-            try await recover()
-            try await operation()
-        }
+        Self.targetStatus(from: try await client.status())
     }
 
     public func stop() async {

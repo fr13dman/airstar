@@ -17,6 +17,34 @@ func fixture(_ name: String) throws -> Data {
         #expect(AirstarHelp.playDiscussion.contains("--audio-track 2"))
         #expect(AirstarHelp.pairDiscussion.contains("--forget"))
     }
+
+    @Test func airstarCLIHelpProcessPrintsWiredExamples() async throws {
+        let cli = try #require(Self.locateAirstarCLI(), "airstar-cli product not built")
+        let root = try await ProcessRunner.run(cli, arguments: ["--help"])
+        #expect(root.status == 0)
+        let rootText = String(decoding: root.stdout, as: UTF8.self)
+        #expect(rootText.contains("airstar-cli cast movie.mkv -d \"Living Room\""))
+        #expect(rootText.contains("airstar-cli play movie.mkv --audio-lang eng --sub-lang eng"))
+
+        let play = try await ProcessRunner.run(cli, arguments: ["play", "--help"])
+        #expect(play.status == 0)
+        #expect(String(decoding: play.stdout, as: UTF8.self).contains("--audio-track 2"))
+    }
+
+    private static func locateAirstarCLI() -> URL? {
+        let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+        let fm = FileManager.default
+        let build = root.appendingPathComponent(".build")
+        guard let enumerator = fm.enumerator(at: build, includingPropertiesForKeys: [.isRegularFileKey]) else {
+            return nil
+        }
+        while let url = enumerator.nextObject() as? URL {
+            guard url.lastPathComponent == "airstar-cli", !url.path.contains(".dSYM") else { continue }
+            guard (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { continue }
+            if fm.isExecutableFile(atPath: url.path) { return url }
+        }
+        return nil
+    }
 }
 
 @Suite struct MediaInfoTests {
@@ -189,7 +217,9 @@ func fixture(_ name: String) throws -> Data {
         let out = URL(fileURLWithPath: "/tmp/out")
         let args = plan.ffmpegArguments(input: URL(fileURLWithPath: "/m/movie.mkv"), outputDirectory: out, startAt: 90.5)
         let joined = args.joined(separator: " ")
-        #expect(joined.contains("-ss 90.500 -i /m/movie.mkv"))
+        // Mixed copy/transcode: disable accurate seek so audio is not trimmed to -ss while
+        // copied video keeps the extra from the previous keyframe (ffmpeg -accurate_seek).
+        #expect(joined.contains("-noaccurate_seek -ss 90.500 -i /m/movie.mkv"))
         #expect(joined.contains("-map 0:0 -map 0:1"))
         #expect(joined.contains("-c:v copy -tag:v hvc1"))
         #expect(joined.contains("-c:a aac -ac 1 -b:a 192k"))
@@ -206,6 +236,20 @@ func fixture(_ name: String) throws -> Data {
         let joined = args.joined(separator: " ")
         #expect(joined.contains("-c:v h264_videotoolbox"))
         #expect(joined.contains("-g 96"))
+        #expect(!args.contains("-noaccurate_seek"))
+    }
+
+    @Test func ffmpegArgumentsForTranscodePlanKeepAccurateSeek() throws {
+        let info = try MediaInfo.parse(ffprobeJSON: fixture("vp9_opus"))
+        let plan = try TranscodePlanner.plan(for: info, capabilities: .local)
+        let args = plan.ffmpegArguments(
+            input: URL(fileURLWithPath: "/m/a.mkv"),
+            outputDirectory: URL(fileURLWithPath: "/tmp/o"),
+            startAt: 6
+        )
+        let joined = args.joined(separator: " ")
+        #expect(joined.contains("-ss 6.000 -i /m/a.mkv"))
+        #expect(!args.contains("-noaccurate_seek"))
     }
 
     @Test func summaryDescribesEachStream() throws {
