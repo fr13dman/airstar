@@ -169,6 +169,98 @@ struct HLSPackagerIntegrationTests {
         await packager.cleanup()
     }
 
+    @Test func packagesSoftSubtitlesAndServesWebVTT() async throws {
+        let dir = try TestMedia.makeDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let tools = try #require(TestMedia.tools)
+        let input = try await TestMedia.h264WithTextSubtitles(in: dir)
+        let info = try await MediaProbe.probe(input, tools: tools)
+        #expect(info.textSubtitles.count == 1)
+        #expect(info.textSubtitles[0].language == "eng")
+
+        let plan = try TranscodePlanner.plan(for: info, subtitle: .track(1), capabilities: .local)
+        let packager = try HLSPackager(input: input, tools: tools, root: dir.appendingPathComponent("hls"))
+        let generation = try await packager.start(plan: plan)
+        #expect(generation.playlistPath == "gen-1/master.m3u8")
+
+        let master = try String(contentsOf: generation.directory.appendingPathComponent("master.m3u8"), encoding: .utf8)
+        #expect(master.contains("TYPE=SUBTITLES"))
+        #expect(master.contains("URI=\"subs.m3u8\""))
+        #expect(master.contains("index.m3u8"))
+        let playlist = try String(contentsOf: generation.directory.appendingPathComponent("subs.m3u8"), encoding: .utf8)
+        #expect(playlist.contains("subs.vtt"))
+        let vtt = try String(contentsOf: generation.directory.appendingPathComponent("subs.vtt"), encoding: .utf8)
+        #expect(vtt.contains("X-TIMESTAMP-MAP=MPEGTS:0,LOCAL:00:00:00.000"))
+        #expect(vtt.contains("Early"))
+        #expect(vtt.contains("Overlap"))
+        #expect(vtt.contains("Later"))
+
+        let server = MediaHTTPServer(root: await packager.root)
+        try await server.start(host: "127.0.0.1")
+        defer { server.stop() }
+        let masterURL = try #require(server.url(for: generation.playlistPath, host: "127.0.0.1"))
+        let (masterData, masterResponse) = try await URLSession.shared.data(from: masterURL)
+        let masterHTTP = try #require(masterResponse as? HTTPURLResponse)
+        #expect(masterHTTP.statusCode == 200)
+        #expect(masterHTTP.value(forHTTPHeaderField: "Content-Type") == "application/vnd.apple.mpegurl")
+        #expect(String(decoding: masterData, as: UTF8.self).contains("TYPE=SUBTITLES"))
+
+        let vttURL = try #require(server.url(for: "gen-1/subs.vtt", host: "127.0.0.1"))
+        let (vttData, vttResponse) = try await URLSession.shared.data(from: vttURL)
+        let vttHTTP = try #require(vttResponse as? HTTPURLResponse)
+        #expect(vttHTTP.statusCode == 200)
+        #expect(vttHTTP.value(forHTTPHeaderField: "Content-Type") == "text/vtt")
+        #expect(String(decoding: vttData, as: UTF8.self).contains("Early"))
+
+        await packager.cleanup()
+    }
+
+    @Test func offsetGenerationAlignsSubtitleCues() async throws {
+        let dir = try TestMedia.makeDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let tools = try #require(TestMedia.tools)
+        let input = try await TestMedia.h264WithTextSubtitles(in: dir)
+        let info = try await MediaProbe.probe(input, tools: tools)
+        let plan = try TranscodePlanner.plan(for: info, subtitle: .track(1), capabilities: .local)
+        let packager = try HLSPackager(input: input, tools: tools, root: dir.appendingPathComponent("hls"))
+        let generation = try await packager.start(plan: plan, at: 5)
+        #expect(generation.startOffset == 5)
+        #expect(generation.playlistPath == "gen-1/master.m3u8")
+
+        let vtt = try String(contentsOf: generation.directory.appendingPathComponent("subs.vtt"), encoding: .utf8)
+        #expect(vtt.contains("X-TIMESTAMP-MAP=MPEGTS:0,LOCAL:00:00:00.000"))
+        #expect(!vtt.contains("Early"))
+        #expect(vtt.contains("Overlap"))
+        #expect(vtt.contains("Later"))
+        #expect(vtt.contains("00:00:00.000 --> 00:00:01.000"))
+        #expect(vtt.contains("00:00:02.000 --> 00:00:03.000"))
+        await packager.cleanup()
+    }
+
+    @Test func failedSubtitleExtractStopsFFmpeg() async throws {
+        let dir = try TestMedia.makeDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let tools = try #require(TestMedia.tools)
+        let input = try await TestMedia.h264WithTextSubtitles(in: dir)
+        let info = try await MediaProbe.probe(input, tools: tools)
+        let base = try TranscodePlanner.plan(for: info, subtitle: .track(1), capabilities: .local)
+        let missing = SubtitleStreamInfo(
+            index: 99, trackNumber: 1, codec: "subrip", language: "eng",
+            title: nil, isDefault: false, isText: true
+        )
+        let plan = TranscodePlan(
+            video: base.video, videoAction: base.videoAction,
+            audio: base.audio, audioAction: base.audioAction,
+            subtitle: missing, segmentFormat: base.segmentFormat
+        )
+        let packager = try HLSPackager(input: input, tools: tools, root: dir.appendingPathComponent("hls"))
+        await #expect(throws: AirstarError.self) {
+            try await packager.start(plan: plan)
+        }
+        #expect(await packager.hasRunningProcess() == false)
+        await packager.cleanup()
+    }
+
     @Test func failingInputSurfacesFFmpegError() async throws {
         let dir = try TestMedia.makeDirectory()
         defer { try? FileManager.default.removeItem(at: dir) }

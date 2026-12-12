@@ -12,6 +12,7 @@ struct InfoCommand: AsyncParsableCommand {
     var file: String
 
     @OptionGroup var audio: AudioOptions
+    @OptionGroup var subtitles: SubtitleOptions
 
     @Flag(help: "Plan for a receiver without HEVC support (forces H.264).")
     var forceH264 = false
@@ -21,16 +22,28 @@ struct InfoCommand: AsyncParsableCommand {
         let url = URL(fileURLWithPath: file)
         let info = try await MediaProbe.probe(url, tools: tools)
         print("\(url.lastPathComponent)  (\(info.container), \(StatusFormatter.time(info.duration)))")
-        for video in info.videoStreams {
+        for (i, video) in info.videoStreams.enumerated() {
             let fps = video.frameRate.map { String(format: " %.3g fps", $0) } ?? ""
-            print("  video #\(video.index): \(video.codec) \(video.profile ?? "") \(video.width)x\(video.height) \(video.pixelFormat ?? "")\(fps)")
+            print("  video #\(i + 1) (stream \(video.index)): \(video.codec) \(video.profile ?? "") \(video.width)x\(video.height) \(video.pixelFormat ?? "")\(fps)")
         }
-        for track in info.audioStreams {
-            print("  audio \(track.label)\(track.isDefault ? " (default)" : "")")
+        if info.audioStreams.isEmpty {
+            print("  audio: (none)")
+        } else {
+            for track in info.audioStreams {
+                print("  audio \(track.label)\(track.isDefault ? " (default)" : "")")
+            }
+        }
+        if info.subtitleStreams.isEmpty {
+            print("  subtitles: (none)")
+        } else {
+            for track in info.subtitleStreams {
+                print("  subtitles \(track.label)\(track.isDefault ? " (default)" : "")")
+            }
         }
         let plan = try TranscodePlanner.plan(
             for: info,
             audio: audio.selection,
+            subtitle: subtitles.selection,
             capabilities: forceH264 ? ReceiverCapabilities(supportsHEVC: false) : .local
         )
         print("Plan:")
@@ -55,5 +68,25 @@ struct AudioOptions: ParsableArguments {
         if let track { return .track(track) }
         if let language { return .language(language) }
         return .automatic
+    }
+}
+
+struct SubtitleOptions: ParsableArguments {
+    @Option(name: .customLong("sub-track"), help: "Text subtitle track number as soft WebVTT (1-based, see `info`). Default: off.")
+    var track: Int?
+
+    @Option(name: .customLong("sub-lang"), help: "Text subtitle language as soft WebVTT, e.g. eng. Default: off.")
+    var language: String?
+
+    func validate() throws {
+        if track != nil && language != nil {
+            throw ValidationError("Use either --sub-track or --sub-lang, not both.")
+        }
+    }
+
+    var selection: SubtitleSelection {
+        if let track { return .track(track) }
+        if let language { return .language(language) }
+        return .off
     }
 }

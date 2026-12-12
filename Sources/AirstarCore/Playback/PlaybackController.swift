@@ -8,6 +8,8 @@ public struct PlayerSnapshot: Sendable, Equatable {
     public var duration: Double
     public var volume: Double
     public var audioLabel: String?
+    /// `"off"` or a subtitle track label.
+    public var subtitleLabel: String
     public var targetName: String
     public var message: String?
 }
@@ -24,6 +26,8 @@ public actor PlaybackController {
     let capabilities: ReceiverCapabilities
 
     public private(set) var plan: TranscodePlan
+    private var audioSelection: AudioSelection
+    private var subtitleSelection: SubtitleSelection
     public private(set) var state: PlaybackState = .idle
     private(set) var generation: HLSGeneration?
     private var position: Double = 0
@@ -35,12 +39,15 @@ public actor PlaybackController {
     private var seekCheck: (target: Double, due: Date)?
     /// Set once the target ignores an in-place seek; later seeks restart ffmpeg instead.
     private(set) var inPlaceSeekUnreliable = false
+    /// Sticky Shift+←/→ seek multiplier (2×→3×→4× of 10 s).
+    private var shiftSeekRate = ShiftSeekRate()
     let seekVerificationDelay: Double
 
     public init(
         input: URL,
         media: MediaInfo,
         audio: AudioSelection,
+        subtitle: SubtitleSelection = .off,
         capabilities: ReceiverCapabilities,
         packager: HLSPackager,
         server: MediaHTTPServer,
@@ -56,7 +63,11 @@ public actor PlaybackController {
         self.urlHost = urlHost
         self.target = target
         self.seekVerificationDelay = seekVerificationDelay
-        self.plan = try TranscodePlanner.plan(for: media, audio: audio, capabilities: capabilities)
+        self.audioSelection = audio
+        self.subtitleSelection = subtitle
+        self.plan = try TranscodePlanner.plan(
+            for: media, audio: audio, subtitle: subtitle, capabilities: capabilities
+        )
     }
 
     public func start() async throws {
@@ -78,11 +89,23 @@ public actor PlaybackController {
             case .togglePause:
                 try await togglePause()
             case .seek(let delta):
+                shiftSeekRate.reset()
                 try await seek(to: position + delta)
+            case .shiftSeek(let forward):
+                let delta = shiftSeekRate.advance(forward: forward)
+                show("Seek \(shiftSeekRate.multiplier)×")
+                try await seek(to: position + delta)
+            case .jumpToPercent(let digit):
+                shiftSeekRate.reset()
+                guard media.duration.isFinite, media.duration > 0 else { break }
+                let clamped = min(max(digit, 0), 9)
+                try await seek(to: media.duration * Double(clamped) / 10.0)
             case .volume(let delta):
                 try await changeVolume(by: delta)
             case .cycleAudio:
                 try await cycleAudio()
+            case .cycleSubtitle:
+                try await cycleSubtitle()
             }
         } catch {
             show(error.localizedDescription)
@@ -154,6 +177,7 @@ public actor PlaybackController {
             duration: media.duration,
             volume: volume,
             audioLabel: plan.audio?.label,
+            subtitleLabel: plan.subtitle?.label ?? "off",
             targetName: target.displayName,
             message: message
         )
@@ -242,8 +266,36 @@ public actor PlaybackController {
         }
         let current = plan.audio?.trackNumber ?? 0
         let next = tracks.first(where: { $0.trackNumber > current }) ?? tracks[0]
-        plan = try TranscodePlanner.plan(for: media, audio: .track(next.trackNumber), capabilities: capabilities)
+        audioSelection = .track(next.trackNumber)
+        plan = try TranscodePlanner.plan(
+            for: media, audio: audioSelection, subtitle: subtitleSelection, capabilities: capabilities
+        )
         show("Audio \(next.label)")
+        state = state.applying(.seekBegan)
+        try await begin(at: position)
+    }
+
+    private func cycleSubtitle() async throws {
+        let tracks = media.textSubtitles
+        guard !tracks.isEmpty else {
+            show("No text subtitle tracks")
+            return
+        }
+        let current = plan.subtitle?.trackNumber ?? 0
+        let nextSelection: SubtitleSelection
+        let message: String
+        if let next = tracks.first(where: { $0.trackNumber > current }) {
+            nextSelection = .track(next.trackNumber)
+            message = "Subtitles \(next.label)"
+        } else {
+            nextSelection = .off
+            message = "Subtitles off"
+        }
+        subtitleSelection = nextSelection
+        plan = try TranscodePlanner.plan(
+            for: media, audio: audioSelection, subtitle: subtitleSelection, capabilities: capabilities
+        )
+        show(message)
         state = state.applying(.seekBegan)
         try await begin(at: position)
     }
@@ -261,21 +313,42 @@ public enum StatusFormatter {
         return h > 0 ? String(format: "%d:%02d:%02d", h, m, s) : String(format: "%02d:%02d", m, s)
     }
 
-    public static let keyHelp = "space pause  ←/→ 10s  ↑/↓ 60s  +/- volume  a audio  q quit"
+    public static let keyHelp =
+        "space pause  ←/→ 10s  ⇧+←/→ seek 2–4×  ↑/↓ 60s  0-9 jump%  +/- vol  a audio  s sub  q quit"
 
-    /// One status line, e.g. "▶ 01:23 / 45:00  vol 80%  audio #1 eng ac3 6ch  → TCL TV".
-    public static func line(_ snapshot: PlayerSnapshot) -> String {
-        var parts = ["\(snapshot.state.symbol) \(time(snapshot.position)) / \(time(snapshot.duration))"]
-        parts.append("vol \(Int((snapshot.volume * 100).rounded()))%")
-        if let audio = snapshot.audioLabel { parts.append("audio \(audio)") }
-        parts.append("-> \(snapshot.targetName)")
-        if case .failed(let reason) = snapshot.state {
-            parts.append("error: \(reason)")
-        } else if snapshot.state == .ended {
-            parts.append("ended (space replays, q quits)")
-        } else if let message = snapshot.message {
-            parts.append(message)
+    /// Unicode progress bar, e.g. `[████░░░░]`. `width` is the inner fill width (excluding brackets).
+    public static func bar(position: Double, duration: Double, width: Int) -> String {
+        let inner = max(1, width)
+        let ratio: Double
+        if duration.isFinite, duration > 0, position.isFinite {
+            ratio = min(max(position / duration, 0), 1)
+        } else {
+            ratio = 0
         }
-        return parts.joined(separator: "  ")
+        let filled = min(inner, Int((ratio * Double(inner)).rounded(.down)))
+        let empty = inner - filled
+        return "[" + String(repeating: "█", count: filled) + String(repeating: "░", count: empty) + "]"
+    }
+
+    /// One status line with an optional progress bar sized for `columns`.
+    public static func line(_ snapshot: PlayerSnapshot, columns: Int = 100) -> String {
+        let timePart = "\(snapshot.state.symbol) \(time(snapshot.position)) / \(time(snapshot.duration))"
+        var meta: [String] = ["vol \(Int((snapshot.volume * 100).rounded()))%"]
+        if let audio = snapshot.audioLabel { meta.append("audio \(audio)") }
+        meta.append("sub \(snapshot.subtitleLabel)")
+        meta.append("-> \(snapshot.targetName)")
+        if case .failed(let reason) = snapshot.state {
+            meta.append("error: \(reason)")
+        } else if snapshot.state == .ended {
+            meta.append("ended (space replays, q quits)")
+        } else if let message = snapshot.message {
+            meta.append(message)
+        }
+        let metaPart = meta.joined(separator: "  ")
+        // Reserve space for time + meta + gaps; give the rest to the bar (capped).
+        let reserved = timePart.count + metaPart.count + 6
+        let barInner = min(40, max(8, columns - reserved - 2))
+        let barPart = bar(position: snapshot.position, duration: snapshot.duration, width: barInner)
+        return "\(timePart)  \(barPart)  \(metaPart)"
     }
 }

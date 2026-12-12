@@ -6,7 +6,11 @@ public enum AirstarError: Error, LocalizedError, Equatable {
     case invalidMedia(String)
     case noVideoStream
     case noAudioTrackMatching(String)
+    case noSubtitleTrackMatching(String)
+    case subtitleNotRenderable(String)
     case deviceNotFound(String)
+    case noReceiversFound
+    case invalidDeviceSelection(String)
     case ambiguousDevice(String, matches: [String])
     case deviceLacksVideoSupport(String)
     case pairingRequired(String)
@@ -29,8 +33,16 @@ public enum AirstarError: Error, LocalizedError, Equatable {
             return "The file has no video stream."
         case .noAudioTrackMatching(let selector):
             return "No audio track matches '\(selector)'. Run `airstar-cli info <file>` to list tracks."
+        case .noSubtitleTrackMatching(let selector):
+            return "No subtitle track matches '\(selector)'. Run `airstar-cli info <file>` to list tracks."
+        case .subtitleNotRenderable(let label):
+            return "Subtitle \(label) is image-based and cannot be shown as WebVTT. Choose a text track (SRT/ASS/mov_text)."
         case .deviceNotFound(let query):
-            return "No AirPlay device matching '\(query)' was found. Run `airstar-cli devices` to list receivers."
+            return "No receiver matching '\(query)' was found. Run `airstar-cli devices` to list receivers."
+        case .noReceiversFound:
+            return "No AirPlay or Google Cast receivers found. Check that the TV is on the same network, then retry."
+        case .invalidDeviceSelection(let detail):
+            return "Invalid device selection: \(detail)"
         case .ambiguousDevice(let query, let matches):
             return "'\(query)' matches several devices: \(matches.joined(separator: ", ")). Use a more specific name or the device ID."
         case .deviceLacksVideoSupport(let name):

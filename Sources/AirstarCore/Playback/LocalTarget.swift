@@ -49,8 +49,31 @@ public final class LocalTarget: NSObject, PlaybackTarget, NSWindowDelegate {
     }
 
     public func load(url: URL, segmentFormat: SegmentFormat) async throws {
-        player.replaceCurrentItem(with: AVPlayerItem(url: url))
+        let item = AVPlayerItem(url: url)
+        player.appliesMediaSelectionCriteriaAutomatically = true
+        player.replaceCurrentItem(with: item)
         player.play()
+        await Self.selectSoftSubtitles(on: item)
+    }
+
+    /// Enables a legible (WebVTT) option from an HLS master playlist when present.
+    static func selectSoftSubtitles(on item: AVPlayerItem) async {
+        for _ in 0..<50 {
+            if item.status == .readyToPlay || item.status == .failed { break }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        guard item.status == .readyToPlay else { return }
+        do {
+            guard let group = try await item.asset.loadMediaSelectionGroup(for: .legible) else { return }
+            let option = group.defaultOption
+                ?? AVMediaSelectionGroup.mediaSelectionOptions(from: group.options, with: Locale.current).first
+                ?? group.options.first
+            if let option {
+                item.select(option, in: group)
+            }
+        } catch {
+            // Video still plays if subtitle selection fails.
+        }
     }
 
     public func play() async throws { player.play() }

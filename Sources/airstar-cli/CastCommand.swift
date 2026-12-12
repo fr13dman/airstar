@@ -11,13 +11,14 @@ struct CastCommand: AsyncParsableCommand {
     @Argument(help: "Path to an MKV (or any ffmpeg-readable) file.", completion: .file())
     var file: String
 
-    @Option(name: [.short, .long], help: "Receiver name, name fragment or device ID (see `devices`).")
-    var device: String
+    @Option(name: [.short, .long], help: "Receiver name, name fragment or device ID. Omit to pick from a scanned list.")
+    var device: String?
 
     @Option(help: "Protocol: auto (Google Cast when the TV offers it, else AirPlay), airplay or googlecast.")
     var via: StreamingProtocol = .auto
 
     @OptionGroup var audio: AudioOptions
+    @OptionGroup var subtitles: SubtitleOptions
 
     @Flag(help: "Transcode HEVC to H.264 for receivers that cannot play HEVC.")
     var forceH264 = false
@@ -49,12 +50,32 @@ struct CastCommand: AsyncParsableCommand {
         let input = URL(fileURLWithPath: file).standardizedFileURL
         let media = try await MediaProbe.probe(input, tools: tools)
 
-        print("Looking for \(device)…")
+        if let device {
+            print("Looking for \(device)…")
+        } else {
+            print("Scanning for receivers…")
+        }
         async let airPlayScan = via == .googlecast ? [] : AirPlayBrowser.scan(timeout: timeout)
         async let castScan = via == .airplay ? [] : CastBrowser.scan(timeout: timeout)
-        var receiver = try MediaReceiver.select(device, airPlay: try await airPlayScan, googleCast: try await castScan, via: via)
-        if via == .auto {
-            receiver = await receiver.preferringGoogleCast()
+        let airPlay = try await airPlayScan
+        let googleCast = try await castScan
+        var receiver: MediaReceiver
+        if let device {
+            receiver = try MediaReceiver.select(device, airPlay: airPlay, googleCast: googleCast, via: via)
+            if via == .auto {
+                receiver = await receiver.preferringGoogleCast()
+            }
+        } else {
+            var choices = MediaReceiver.candidates(airPlay: airPlay, googleCast: googleCast, via: via)
+            if via == .auto {
+                // Resolve protocol before the prompt so the listed label matches the connection.
+                var resolved: [MediaReceiver] = []
+                for choice in choices {
+                    resolved.append(await choice.preferringGoogleCast())
+                }
+                choices = resolved
+            }
+            receiver = try DevicePicker.select(choices)
         }
         print("Connecting to \(receiver.name) over \(receiver.protocolName)…")
 
@@ -65,8 +86,9 @@ struct CastCommand: AsyncParsableCommand {
         do {
             try await server.start(host: "0.0.0.0", port: port)
             controller = try PlaybackController(
-                input: input, media: media, audio: audio.selection, capabilities: connection.capabilities,
-                packager: packager, server: server, urlHost: connection.host, target: connection.target
+                input: input, media: media, audio: audio.selection, subtitle: subtitles.selection,
+                capabilities: connection.capabilities, packager: packager, server: server,
+                urlHost: connection.host, target: connection.target
             )
             print("Preparing \(input.lastPathComponent) for \(receiver.name)…")
             try await controller.start()

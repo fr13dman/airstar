@@ -50,6 +50,39 @@ public enum MediaReceiver: Sendable {
         }
         throw AirstarError.deviceNotFound(query)
     }
+
+    /// Receivers offered by an interactive `cast` picker (no `--device`).
+    /// In `.auto`, Google Cast wins when the same name appears on both protocols.
+    public static func candidates(
+        airPlay: [AirPlayDevice],
+        googleCast: [CastDevice],
+        via choice: StreamingProtocol
+    ) -> [MediaReceiver] {
+        let casts = googleCast.filter(\.supportsVideo).map { MediaReceiver.googleCast($0) }
+        let airPlays = airPlay.filter(\.supportsHLSVideo).map { MediaReceiver.airPlay($0) }
+        let merged: [MediaReceiver]
+        switch choice {
+        case .googlecast:
+            merged = casts
+        case .airplay:
+            merged = airPlays
+        case .auto:
+            let castNames = Set(casts.map { $0.name.lowercased() })
+            merged = casts + airPlays.filter { !castNames.contains($0.name.lowercased()) }
+        }
+        return merged.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
+    /// One-line label for picker / status output.
+    public var pickerLabel: String {
+        switch self {
+        case .airPlay(let device):
+            let video = device.supportsHLSVideo ? "HLS video" : "no HLS video"
+            return "\(device.name)  [AirPlay]  \(video)"
+        case .googleCast(let device):
+            return "\(device.name)  [Google Cast]  video"
+        }
+    }
 }
 
 extension MediaReceiver {

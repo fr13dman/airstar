@@ -88,7 +88,7 @@ Lessons from the real network:
 
 ### Probe (`MediaProbe`, `MediaInfo`)
 
-The probe runs `ffprobe -print_format json -show_format -show_streams`. Video streams marked as `attached_pic` (cover art) are skipped. Audio tracks get 1-based track numbers, which `--audio-track` uses. `--audio-lang` matches language codes exactly or by prefix (`en` matches `eng`).
+The probe runs `ffprobe -print_format json -show_format -show_streams`. Video streams marked as `attached_pic` (cover art) are skipped. Audio tracks get 1-based track numbers, which `--audio-track` uses. `--audio-lang` matches language codes exactly or by prefix (`en` matches `eng`). Subtitle streams are listed the same way (`--sub-track` / `--sub-lang`); text codecs (SRT/ASS/mov_text/…) are exported as soft WebVTT, image-based (PGS/VobSub) are shown but not selectable.
 
 ### Planner (`TranscodePlanner`)
 
@@ -101,6 +101,7 @@ The planner is a pure function, which makes it easy to unit test:
 | Anything else (VP9, AV1, 10-bit H.264, MPEG-2, and so on) | `h264_videotoolbox`; bitrate 2.5, 5, 8 or 20 Mbit/s by height; GOP of 4 s |
 | AAC audio | copy |
 | Other audio (AC3, E-AC3, DTS, TrueHD, Opus, FLAC) | AAC, at most 2 channels, 192 kbit/s |
+| Text subtitle selected | keep A/V plan unchanged; extract WebVTT + HLS master playlist with `SUBTITLES` rendition (Homebrew ffmpeg has no libass burn-in filter) |
 
 ### Segment container (an important finding)
 
@@ -123,7 +124,7 @@ ffmpeg -hide_banner -nostdin -loglevel error -y [-ss START] -i input.mkv \
 ```
 
 - **Readiness:** `start()` returns once the playlist lists at least two segments, or is complete.
-- **Generations:** seeking past what has been transcoded, or switching audio track, starts a new generation (`gen-2`, `gen-3`, ...) with `-ss`. The controller adds the generation's start offset to every position the target reports.
+- **Generations:** seeking past what has been transcoded, or switching audio / subtitle track, starts a new generation (`gen-2`, `gen-3`, ...) with `-ss`. The controller adds the generation's start offset to every position the target reports.
 - **Progress:** `progress()` sums the playlist's `#EXTINF` durations and watches for `#EXT-X-ENDLIST`.
 - **Stopping ffmpeg:** `Process.waitUntilExit()` deadlocked the test runner, because it needs a run loop that cooperative-pool threads don't have. Stopping now sends SIGTERM, polls `isRunning`, and falls back to SIGKILL after 3 s.
 
@@ -195,18 +196,21 @@ Plain HTTP on the control connection, which must stay open for the whole session
 
 ### Terminal UI
 
-- **Keys.** `TerminalInput` turns off canonical mode and echo but keeps `ISIG`, so Ctrl-C still raises SIGINT. `KeyDecoder` maps bytes to commands and buffers arrow-key escape sequences that arrive split across reads:
+- **Keys.** `TerminalInput` turns off canonical mode and echo but keeps `ISIG`, so Ctrl-C still raises SIGINT. `KeyDecoder` maps bytes to commands and buffers CSI escape sequences (including xterm modifiers) that arrive split across reads:
 
   | Key | Command |
   | --- | --- |
   | space | pause / resume |
-  | ← → | seek 10 s |
+  | ← → | seek 10 s (resets shift-seek rate) |
+  | Shift+← → | sticky seek rate 2×→3×→4× of 10 s (no Alt/Ctrl; Ctrl+arrow is macOS Spaces) |
   | ↑ ↓ | seek 60 s |
+  | `0`–`9` | jump to 0%–90% of duration |
   | `+` `-` | volume |
   | `a` | cycle audio track |
+  | `s` | cycle soft WebVTT subtitle (incl. off) |
   | `q` | quit |
 
-- **Session runner.** `SessionRunner` redraws a one-line status every 0.5 s. SIGINT, SIGTERM, SIGHUP, `q` and closing the window all go through one `finish()`, which stops the target (sending `/stop`), stops ffmpeg, shuts down the server, deletes the temp directory and restores the terminal. Without a TTY (piped output), the session ends when the media ends.
+- **Session runner.** `SessionRunner` redraws a one-line status every 0.5 s, including a Unicode progress bar sized to the terminal width. SIGINT, SIGTERM, SIGHUP, `q` and closing the window all go through one `finish()`, which stops the target (sending `/stop`), stops ffmpeg, shuts down the server, deletes the temp directory and restores the terminal. Without a TTY (piped output), the session ends when the media ends. Third-party progress libraries (Noora, Progress.swift) were rejected because they own a task-step UI lifecycle and conflict with raw-mode key input; see [audio-subtitles-progressbar-implementation.md](audio-subtitles-progressbar-implementation.md).
 - **AppKit integration.** Calling `NSApplication.run()` from inside the async command blocked the main dispatch queue, starving the main actor and the signal handlers, so `play` hung. It's now started with `RunLoop.main.perform { NSApplication.shared.run() }` while the async task stays suspended.
 
 ## Testing
@@ -216,11 +220,11 @@ Plain HTTP on the control connection, which must stay open for the whole session
 | Area | Tests |
 | --- | --- |
 | Discovery | feature-flag parsing from real TXT records, version and pairing-mode rules, device selection, IPv6 scope stripping |
-| Media | ffprobe fixtures (H.264 + AC3/AAC, HEVC 10-bit + DTS, VP9 + Opus), audio selection, every planner branch, ffmpeg argument building |
+| Media | ffprobe fixtures (H.264 + AC3/AAC, HEVC 10-bit + DTS, VP9 + Opus), audio/subtitle selection, soft WebVTT planner branch, generation-relative cue alignment, ffmpeg argument building |
 | HLS (integration, needs ffmpeg) | generate MKVs with `lavfi`, package, serve over HTTP (200, 206 Range, 404, content types), restart at an offset with another audio track, VideoToolbox transcoding, ffmpeg failure reporting |
 | AirPlay protocol | TLV8 fragmentation, RFC 5054 SRP vectors, HAP framing (split reads, tampering), PIN, transient and impostor pairing flows, HTTP/RTSP parser, request bodies, playback-info parsing |
 | AirPlay client (TCP mock) | AirPlay 1 plain HTTP, AirPlay 2 transient with encryption, PIN pair then verify, wrong PIN, rejected `/play` with text fallback |
-| Playback | key decoding, state machine, seek planner, status formatting, controller with a fake target (start, pause, seek, volume, audio cycling, end detection, failure, ignored-seek fallback) |
+| Playback | key decoding (modifiers, %-jumps, `s`), state machine, seek planner, status bar formatting, controller with a fake target (start, pause, seek, volume, audio cycling, subtitle cycle message, %-jump, end detection, failure, ignored-seek fallback) |
 
 ### Findings from the TCL 55T7 (Google TV, AirPlay SDK 3.6, AirTunes 377.40)
 
@@ -240,7 +244,7 @@ Plain HTTP on the control connection, which must stay open for the whole session
 
 ## Known limitations
 
-- Subtitles, HDR metadata and surround passthrough are out of scope for v1 (audio is downmixed to stereo AAC).
+- Image-based subtitles (PGS/VobSub), HDR metadata and surround passthrough are out of scope (audio is downmixed to stereo AAC; text subs are soft WebVTT when selected — burn-in needs libass, which default Homebrew ffmpeg does not ship).
 - AirPlay receivers protected by a password (`pw=1`) aren't supported.
 - When video is copied, `-ss` starts at the previous keyframe, so positions after a restart can be off by up to one GOP.
 - The macOS firewall may ask once to allow `airstar-cli` to accept incoming connections. The TV must be able to reach the media server.
