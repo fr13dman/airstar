@@ -134,6 +134,7 @@ final class MockAirPlayReceiver: @unchecked Sendable {
     let listener: NWListener
     private let lock = NSLock()
     private var _received: [Received] = []
+    private var connections: [NWConnection] = []
     var playbackInfoBody: Data
     var playStatus = 200
     var requireAuthentication = false
@@ -176,7 +177,18 @@ final class MockAirPlayReceiver: @unchecked Sendable {
         listener.cancel()
     }
 
+    /// Drops every accepted client connection, simulating a receiver that closed the control socket.
+    func dropConnections() {
+        let current = lock.withLock { () -> [NWConnection] in
+            let current = connections
+            connections.removeAll()
+            return current
+        }
+        for connection in current { connection.cancel() }
+    }
+
     private func serve(_ connection: NWConnection) {
+        lock.withLock { connections.append(connection) }
         let state = ConnectionState()
         connection.start(queue: .global())
         receive(connection, state)

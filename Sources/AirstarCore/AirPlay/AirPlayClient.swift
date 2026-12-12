@@ -14,6 +14,10 @@ public actor AirPlayClient {
     private var eventChannel: EventChannel?
     private var feedbackTask: Task<Void, Never>?
     private var rtspURL = ""
+    private var lastURL: URL?
+    private var lastKnownPosition: Double = 0
+    private var lastDuration: Double?
+    private var lastRate: Double = 1
 
     public init(device: AirPlayDevice, store: PairingStore, version: AirPlayProtocolVersion? = nil) {
         self.device = device
@@ -39,6 +43,31 @@ public actor AirPlayClient {
             throw AirstarError.pairingRequired(device.name)
         }
         try await setupRemoteControlSession()
+    }
+
+    /// Reopens the control connection and restores pairing after a drop.
+    public func reconnect() async throws {
+        feedbackTask?.cancel()
+        feedbackTask = nil
+        eventChannel?.stop()
+        eventChannel = nil
+        try await connection.reconnect()
+        if version == .v2 {
+            if let credentials = try store.load(device.pairingKey) {
+                try await verify(credentials)
+            } else if device.features.contains(.supportsTransientPairing) {
+                try await transientPair()
+            } else {
+                throw AirstarError.pairingRequired(device.name)
+            }
+            try await setupRemoteControlSession()
+        }
+        if let lastURL {
+            try await play(url: lastURL, startPosition: lastKnownPosition)
+            if lastRate == 0 {
+                try await setRate(0)
+            }
+        }
     }
 
     /// Our address on the receiver's network, for building media URLs.
@@ -143,14 +172,23 @@ public actor AirPlayClient {
 
     /// Asks the receiver to fetch and play `url` (an HLS playlist served by this Mac).
     public func play(url: URL, startPosition: Double = 0) async throws {
+        lastURL = url
+        lastKnownPosition = startPosition
+        lastRate = 1
         var lastStatus = 0
+        let startFraction: Double
+        if let lastDuration, lastDuration > 0, startPosition > 0 {
+            startFraction = min(max(startPosition / lastDuration, 0), 1)
+        } else {
+            startFraction = 0
+        }
         for attempt in 0..<3 {
             let request = version == .v2
                 ? try AirPlayRequests.playV2(url: url, startSeconds: startPosition, sessionID: sessionID, senderID: senderID)
-                : try AirPlayRequests.playV1(url: url, startFraction: 0, sessionID: sessionID)
+                : try AirPlayRequests.playV1(url: url, startFraction: startFraction, sessionID: sessionID)
             var response = try await connection.send(request)
             if version == .v1, response.status == 400 || response.status == 415 {
-                response = try await connection.send(AirPlayRequests.playV1Text(url: url, startFraction: 0, sessionID: sessionID))
+                response = try await connection.send(AirPlayRequests.playV1Text(url: url, startFraction: startFraction, sessionID: sessionID))
             }
             if response.isSuccess { return }
             lastStatus = response.status
@@ -165,10 +203,12 @@ public actor AirPlayClient {
 
     public func setRate(_ rate: Double) async throws {
         try await expectSuccess(AirPlayRequests.rate(rate, sessionID: sessionID))
+        lastRate = rate
     }
 
     public func scrub(to seconds: Double) async throws {
         try await expectSuccess(AirPlayRequests.scrub(to: seconds, sessionID: sessionID))
+        lastKnownPosition = seconds
     }
 
     public func playbackInfo() async throws -> PlaybackInfo {
@@ -176,7 +216,11 @@ public actor AirPlayClient {
         guard response.isSuccess else {
             throw AirstarError.protocolError("/playback-info returned HTTP \(response.status)")
         }
-        return try PlaybackInfo.parse(response.body)
+        let info = try PlaybackInfo.parse(response.body)
+        if let position = info.position { lastKnownPosition = position }
+        if let duration = info.duration { lastDuration = duration }
+        if let rate = info.rate { lastRate = rate }
+        return info
     }
 
     /// Returns false when the receiver does not accept volume changes for video.

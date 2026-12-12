@@ -120,7 +120,7 @@ public actor PlaybackController {
         }
         if case .failed = state { return snapshot() }
 
-        if let status = try? await target.status(), let generation {
+        if let status = try? await currentStatus(), let generation {
             if let error = status.error {
                 state = state.applying(.failed(error))
                 return snapshot()
@@ -151,6 +151,17 @@ public actor PlaybackController {
             await verifySeek()
         }
         return snapshot()
+    }
+
+    /// Reads target status, reconnecting once if the control connection has dropped.
+    private func currentStatus() async throws -> TargetStatus {
+        do {
+            return try await target.status()
+        } catch {
+            guard Self.isConnectionLost(error) else { throw error }
+            try await target.recover()
+            return try await target.status()
+        }
     }
 
     /// Some receivers (e.g. ones that treated the growing playlist as live) acknowledge `/scrub`
@@ -199,7 +210,9 @@ public actor PlaybackController {
         guard let url = server.url(for: generation.playlistPath, host: urlHost) else {
             throw AirstarError.playbackFailed("HTTP server is not running")
         }
-        try await target.load(url: url, segmentFormat: generation.plan.segmentFormat)
+        try await withConnectionRecovery {
+            try await target.load(url: url, segmentFormat: generation.plan.segmentFormat)
+        }
         position = offset
         sawPlayback = false
         seekCheck = nil
@@ -208,10 +221,14 @@ public actor PlaybackController {
     private func togglePause() async throws {
         switch state {
         case .playing:
-            try await target.pause()
+            try await withConnectionRecovery {
+                try await target.pause()
+            }
             state = state.applying(.paused)
         case .paused:
-            try await target.play()
+            try await withConnectionRecovery {
+                try await target.play()
+            }
             state = state.applying(.resumed)
         case .ended:
             state = state.applying(.prepare)
@@ -231,7 +248,7 @@ public actor PlaybackController {
             available: progress.availableDuration,
             complete: progress.isComplete
         )
-        if inPlaceSeekUnreliable, case .inPlace(let relative) = decision {
+        if (inPlaceSeekUnreliable || target.restartsOnSeek), case .inPlace(let relative) = decision {
             decision = .restart(generation.startOffset + relative)
         }
         state = state.applying(.seekBegan)
@@ -239,18 +256,43 @@ public actor PlaybackController {
         case .inPlace(let relative):
             // Seeking keeps the current rate on both AVPlayer and AirPlay receivers; sending a play/rate
             // right after a scrub makes some receivers resume from the old position.
-            try await target.seek(to: relative)
+            try await withConnectionRecovery {
+                try await target.seek(to: relative)
+            }
             position = generation.startOffset + relative
             seekCheck = (position, Date().addingTimeInterval(seekVerificationDelay))
         case .restart(let offset):
             show("Transcoding from \(StatusFormatter.time(offset))…")
-            try await begin(at: offset)
+            try await withConnectionRecovery {
+                try await begin(at: offset)
+            }
         }
+    }
+
+    /// Retries a command once after restoring a dropped Cast or AirPlay control connection.
+    private func withConnectionRecovery(_ operation: () async throws -> Void) async throws {
+        do {
+            try await operation()
+        } catch {
+            guard Self.isConnectionLost(error) else { throw error }
+            try await target.recover()
+            try await operation()
+        }
+    }
+
+    static func isConnectionLost(_ error: Error) -> Bool {
+        guard let error = error as? AirstarError else { return false }
+        if case .connectionFailed = error { return true }
+        return false
     }
 
     private func changeVolume(by delta: Double) async throws {
         let next = min(max(volume + delta, 0), 1)
-        if try await target.setVolume(next) {
+        var accepted = false
+        try await withConnectionRecovery {
+            accepted = try await target.setVolume(next)
+        }
+        if accepted {
             volume = next
             show("Volume \(Int((next * 100).rounded()))%")
         } else {

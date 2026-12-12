@@ -90,6 +90,11 @@ import Testing
         #expect(media["hlsSegmentFormat"] as? String == "ts")
         #expect(media["hlsVideoSegmentFormat"] as? String == "mpeg2_ts")
         #expect((media["metadata"] as? [String: Any])?["title"] as? String == "Movie")
+        #expect(media["duration"] == nil)
+        let withDuration = try #require(CastClient.loadPayload(
+            url: url, segmentFormat: .mpegts, title: "Movie", startTime: 12, duration: 245.5
+        )["media"] as? [String: Any])
+        #expect((withDuration["duration"] as? NSNumber)?.doubleValue == 245.5)
         let fmp4 = try #require(CastClient.loadPayload(url: url, segmentFormat: .fmp4, title: "M", startTime: 0)["media"] as? [String: Any])
         #expect(fmp4["hlsSegmentFormat"] as? String == "fmp4" && fmp4["hlsVideoSegmentFormat"] as? String == "fmp4")
     }
@@ -245,6 +250,7 @@ import Testing
         #expect(receiver.received.filter { $0.namespace == CastNamespace.media }.allSatisfy { $0.destination == "transport-1" })
         let seek = try #require(receiver.received.first { $0.type == "SEEK" })
         #expect((seek.payload["mediaSessionId"] as? NSNumber)?.intValue == 7)
+        #expect(seek.payload["resumeState"] == nil)
         let load = try #require(receiver.received.first { $0.type == "LOAD" })
         #expect(((load.payload["media"] as? [String: Any])?["contentId"] as? String) == url.absoluteString)
     }
@@ -284,6 +290,48 @@ import Testing
         try await client.connect()
         await #expect(throws: AirstarError.self) { try await client.pause() }
         await client.close()
+    }
+
+    @Test func seekAndStatusRecoverAfterReceiverDropsTheConnection() async throws {
+        let receiver = try MockCastReceiver()
+        let port = try await receiver.start()
+        defer { receiver.stop() }
+
+        let client = CastClient(device: device(port: port), useTLS: false)
+        try await client.connect()
+        let target = CastTarget(client: client, displayName: "Mock TV", title: "Movie")
+        try await target.load(url: url, segmentFormat: .mpegts)
+
+        receiver.dropConnections()
+        try await Task.sleep(nanoseconds: 300_000_000)
+
+        try await target.seek(to: 8)
+        let status = try await target.status()
+        #expect(status.position == 8)
+        #expect(receiver.types(in: CastNamespace.receiver).filter { $0 == "LAUNCH" }.count >= 2)
+        await target.stop()
+    }
+
+    @Test func seekRecoversAfterReceiverSendsClose() async throws {
+        let receiver = try MockCastReceiver()
+        let port = try await receiver.start()
+        defer { receiver.stop() }
+
+        let client = CastClient(device: device(port: port), useTLS: false)
+        try await client.connect()
+        let target = CastTarget(client: client, displayName: "Mock TV", title: "Movie", duration: 180)
+        try await target.load(url: url, segmentFormat: .mpegts)
+
+        receiver.sendClose()
+        try await Task.sleep(nanoseconds: 200_000_000)
+
+        try await target.seek(to: 15)
+        #expect(try await target.status().position == 15)
+        #expect(receiver.types(in: CastNamespace.receiver).filter { $0 == "LAUNCH" }.count >= 2)
+        let loads = receiver.received.filter { $0.type == "LOAD" }
+        #expect(loads.count >= 2)
+        #expect(((loads.last?.payload["media"] as? [String: Any])?["duration"] as? NSNumber)?.doubleValue == 180)
+        await target.stop()
     }
 
     @Test func connectingToClosedPortFails() async throws {
