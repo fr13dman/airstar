@@ -17,6 +17,34 @@ func fixture(_ name: String) throws -> Data {
         #expect(AirstarHelp.playDiscussion.contains("--audio-track 2"))
         #expect(AirstarHelp.pairDiscussion.contains("--forget"))
     }
+
+    @Test func airstarCLIHelpProcessPrintsWiredExamples() async throws {
+        let cli = try #require(Self.locateAirstarCLI(), "airstar-cli product not built")
+        let root = try await ProcessRunner.run(cli, arguments: ["--help"])
+        #expect(root.status == 0)
+        let rootText = String(decoding: root.stdout, as: UTF8.self)
+        #expect(rootText.contains("airstar-cli cast movie.mkv -d \"Living Room\""))
+        #expect(rootText.contains("airstar-cli play movie.mkv --audio-lang eng --sub-lang eng"))
+
+        let play = try await ProcessRunner.run(cli, arguments: ["play", "--help"])
+        #expect(play.status == 0)
+        #expect(String(decoding: play.stdout, as: UTF8.self).contains("--audio-track 2"))
+    }
+
+    private static func locateAirstarCLI() -> URL? {
+        let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+        let fm = FileManager.default
+        let build = root.appendingPathComponent(".build")
+        guard let enumerator = fm.enumerator(at: build, includingPropertiesForKeys: [.isRegularFileKey]) else {
+            return nil
+        }
+        while let url = enumerator.nextObject() as? URL {
+            guard url.lastPathComponent == "airstar-cli", !url.path.contains(".dSYM") else { continue }
+            guard (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { continue }
+            if fm.isExecutableFile(atPath: url.path) { return url }
+        }
+        return nil
+    }
 }
 
 @Suite struct MediaInfoTests {

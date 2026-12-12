@@ -38,7 +38,7 @@ Fixes for three bugs: in-place seek/skip while casting, `Connection failed` afte
 - Heartbeat send failures and Cast `CLOSE` mark the channel closed.
 - `CastChannel.reconnect()` replaces the `NWConnection` (generation-tagged receive loop so the old socket cannot close the new one).
 - `CastClient.reconnect()` relaunches the Default Media Receiver and re-`LOAD`s at the last known time.
-- `CastTarget` / `AirPlayTarget` / `PlaybackController` retry a command once after `AirstarError.connectionFailed`.
+- `PlaybackController` retries a command once after `AirstarError.connectionFailed` by calling `target.recover()`. Cast and AirPlay targets expose `recover()` only; they do not retry internally (avoids two `LAUNCH`+`LOAD` cycles).
 - Cast reconnect reloads at the last known time and pauses again if playback was paused.
 - AirPlay reconnect restores the last known position (`playback-info`, scrub, or the original start). AirPlay 1 converts that position to `Start-Position` using the last reported duration. If playback was paused, reconnect sets rate 0 again.
 
@@ -55,6 +55,8 @@ Swift Argument Parser `CommandConfiguration.discussion` is the supported place f
 - Mock AirPlay drop: `AirPlayTarget.seek` reconnects and restarts `/play` at the last known position.
 - Controller: Cast-style seeks restart packaging; a `connectionFailed` seek recovers and retries.
 - `AirstarHelp` examples for root, devices, info, play, cast, and pair.
+- `airstar-cli --help` and `airstar-cli play --help` process smoke test (Argument Parser wiring, not just string constants).
+- After a dropped Cast/AirPlay socket, `target.seek` throws until `recover()`; the controller retries once.
 
 ## Files
 
