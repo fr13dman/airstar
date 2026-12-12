@@ -5,7 +5,9 @@ import Testing
 @Suite struct KeyDecoderTests {
     @Test func mapsKeysToCommands() {
         var decoder = KeyDecoder()
-        #expect(decoder.decode(Array(" +-aq".utf8)) == [.togglePause, .volume(0.1), .volume(-0.1), .cycleAudio, .quit])
+        #expect(decoder.decode(Array(" +-aqs".utf8)) == [
+            .togglePause, .volume(0.1), .volume(-0.1), .cycleAudio, .quit, .cycleSubtitle,
+        ])
     }
 
     @Test func mapsArrowKeys() {
@@ -14,11 +16,73 @@ import Testing
         #expect(decoder.decode(arrows) == [.seek(10), .seek(-10), .seek(60), .seek(-60)])
     }
 
+    @Test func mapsShiftArrowKeysToShiftSeek() {
+        var decoder = KeyDecoder()
+        // ESC [ 1 ; 2 C / D — Shift+Right / Shift+Left
+        let seq: [UInt8] = [
+            0x1B, 0x5B, 0x31, 0x3B, 0x32, 0x43,
+            0x1B, 0x5B, 0x31, 0x3B, 0x32, 0x44,
+        ]
+        #expect(decoder.decode(seq) == [.shiftSeek(forward: true), .shiftSeek(forward: false)])
+    }
+
+    @Test func ignoresAltAndCtrlHorizontalArrows() {
+        var decoder = KeyDecoder()
+        // ;3 Alt+Left, ;5 Ctrl+Right — reserved by macOS Spaces / Mission Control
+        let seq: [UInt8] = [
+            0x1B, 0x5B, 0x31, 0x3B, 0x33, 0x44,
+            0x1B, 0x5B, 0x31, 0x3B, 0x35, 0x43,
+        ]
+        #expect(decoder.decode(seq) == [])
+    }
+
+    @Test func shiftUpDownStaySixtySeconds() {
+        var decoder = KeyDecoder()
+        let seq: [UInt8] = [0x1B, 0x5B, 0x31, 0x3B, 0x32, 0x41, 0x1B, 0x5B, 0x31, 0x3B, 0x32, 0x42]
+        #expect(decoder.decode(seq) == [.seek(60), .seek(-60)])
+    }
+
+    @Test func shiftSeekRateRampsToFourThenCaps() {
+        var rate = ShiftSeekRate()
+        #expect(rate.advance(forward: true) == 20)
+        #expect(rate.multiplier == 2)
+        #expect(rate.advance(forward: true) == 30)
+        #expect(rate.multiplier == 3)
+        #expect(rate.advance(forward: true) == 40)
+        #expect(rate.multiplier == 4)
+        #expect(rate.advance(forward: true) == 40)
+        #expect(rate.multiplier == 4)
+    }
+
+    @Test func shiftSeekRateResetsOnDirectionChangeAndPlainReset() {
+        var rate = ShiftSeekRate()
+        #expect(rate.advance(forward: true) == 20)
+        #expect(rate.advance(forward: true) == 30)
+        #expect(rate.advance(forward: false) == -20)
+        #expect(rate.multiplier == 2)
+        #expect(rate.advance(forward: false) == -30)
+        rate.reset()
+        #expect(rate.multiplier == 1)
+        #expect(rate.forward == nil)
+        #expect(rate.advance(forward: true) == 20)
+    }
+
+    @Test func mapsDigitKeysToPercentJumps() {
+        var decoder = KeyDecoder()
+        #expect(decoder.decode(Array("05".utf8)) == [.jumpToPercent(0), .jumpToPercent(5)])
+    }
+
     @Test func buffersSplitEscapeSequences() {
         var decoder = KeyDecoder()
         #expect(decoder.decode([0x1B]) == [])
         #expect(decoder.decode([0x5B]) == [])
         #expect(decoder.decode([0x43, UInt8(ascii: " ")]) == [.seek(10), .togglePause])
+    }
+
+    @Test func buffersSplitModifierSequences() {
+        var decoder = KeyDecoder()
+        #expect(decoder.decode([0x1B, 0x5B, 0x31, 0x3B]) == [])
+        #expect(decoder.decode([0x32, 0x43]) == [.shiftSeek(forward: true)])
     }
 
     @Test func ctrlCAndCtrlDQuit() {
@@ -99,14 +163,33 @@ import Testing
         #expect(StatusFormatter.time(.nan) == "00:00")
     }
 
+    @Test func formatsProgressBar() {
+        #expect(StatusFormatter.bar(position: 0, duration: 100, width: 8) == "[░░░░░░░░]")
+        #expect(StatusFormatter.bar(position: 50, duration: 100, width: 8) == "[████░░░░]")
+        #expect(StatusFormatter.bar(position: 100, duration: 100, width: 4) == "[████]")
+        #expect(StatusFormatter.bar(position: 10, duration: 0, width: 4) == "[░░░░]")
+    }
+
     @Test func formatsStatusLine() {
-        let snapshot = PlayerSnapshot(state: .playing, position: 83, duration: 2_700, volume: 0.8, audioLabel: "#1 eng ac3 6ch", targetName: "TCL TV", message: "Volume 80%")
-        #expect(StatusFormatter.line(snapshot) == "▶ 01:23 / 45:00  vol 80%  audio #1 eng ac3 6ch  -> TCL TV  Volume 80%")
+        let snapshot = PlayerSnapshot(
+            state: .playing, position: 83, duration: 2_700, volume: 0.8,
+            audioLabel: "#1 eng ac3 6ch", subtitleLabel: "off", targetName: "TCL TV", message: "Volume 80%"
+        )
+        let line = StatusFormatter.line(snapshot, columns: 120)
+        #expect(line.hasPrefix("▶ 01:23 / 45:00  ["))
+        #expect(line.contains("vol 80%"))
+        #expect(line.contains("audio #1 eng ac3 6ch"))
+        #expect(line.contains("sub off"))
+        #expect(line.contains("-> TCL TV"))
+        #expect(line.contains("Volume 80%"))
     }
 
     @Test func showsErrorsAndEnd() {
-        var snapshot = PlayerSnapshot(state: .failed("ffmpeg died"), position: 0, duration: 10, volume: 1, audioLabel: nil, targetName: "this Mac", message: nil)
-        #expect(StatusFormatter.line(snapshot).hasSuffix("error: ffmpeg died"))
+        var snapshot = PlayerSnapshot(
+            state: .failed("ffmpeg died"), position: 0, duration: 10, volume: 1,
+            audioLabel: nil, subtitleLabel: "off", targetName: "this Mac", message: nil
+        )
+        #expect(StatusFormatter.line(snapshot).contains("error: ffmpeg died"))
         snapshot.state = .ended
         #expect(StatusFormatter.line(snapshot).contains("ended"))
     }
@@ -261,6 +344,37 @@ struct PlaybackControllerTests {
 
         _ = await controller.handle(.cycleAudio)
         #expect(await controller.plan.audio?.language == "eng")
+        await controller.shutdown()
+    }
+
+    @Test func cyclingSubtitlesWithNoneShowsMessage() async throws {
+        let dir = try TestMedia.makeDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let target = FakeTarget()
+        let (controller, _) = try await makeController(target: target, dir: dir)
+        try await controller.start()
+        _ = await controller.handle(.cycleSubtitle)
+        #expect(await controller.snapshot().message == "No text subtitle tracks")
+        #expect(await controller.snapshot().subtitleLabel == "off")
+        await controller.shutdown()
+    }
+
+    @Test func jumpToPercentSeeksAbsolutely() async throws {
+        let dir = try TestMedia.makeDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let target = FakeTarget()
+        let (controller, _) = try await makeController(target: target, dir: dir)
+        try await controller.start()
+        target.statusToReport = TargetStatus(position: 1, isPlaying: true, isReady: true)
+        _ = await controller.tick()
+        for _ in 0..<100 where !(await packagerComplete(controller)) {
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        // 12s fixture → 50% ≈ 6s
+        _ = await controller.handle(.jumpToPercent(5))
+        #expect(target.calls.contains { $0.hasPrefix("seek ") })
+        let snap = await controller.snapshot()
+        #expect(abs(snap.position - 6) < 1.5)
         await controller.shutdown()
     }
 

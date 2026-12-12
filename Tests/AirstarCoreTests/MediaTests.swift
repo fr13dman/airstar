@@ -39,6 +39,65 @@ func fixture(_ name: String) throws -> Data {
         """
         let info = try MediaInfo.parse(ffprobeJSON: Data(json.utf8))
         #expect(info.videoStreams.map(\.index) == [1])
+        #expect(info.subtitleStreams.isEmpty)
+    }
+
+    @Test func parsesTextAndImageSubtitles() throws {
+        let json = """
+        {"streams":[
+          {"index":0,"codec_type":"video","codec_name":"h264","width":640,"height":360,"pix_fmt":"yuv420p"},
+          {"index":1,"codec_type":"audio","codec_name":"aac","channels":2,"tags":{"language":"eng"},"disposition":{"default":1}},
+          {"index":2,"codec_type":"subtitle","codec_name":"subrip","tags":{"language":"eng","title":"English"},"disposition":{"default":1}},
+          {"index":3,"codec_type":"subtitle","codec_name":"ass","tags":{"language":"jpn"}},
+          {"index":4,"codec_type":"subtitle","codec_name":"hdmv_pgs_subtitle","tags":{"language":"eng","title":"Forced"}}
+        ],"format":{"format_name":"matroska,webm","duration":"10.0"}}
+        """
+        let info = try MediaInfo.parse(ffprobeJSON: Data(json.utf8))
+        #expect(info.subtitleStreams.count == 3)
+        #expect(info.textSubtitles.count == 2)
+        let eng = info.subtitleStreams[0]
+        #expect(eng.trackNumber == 1 && eng.index == 2 && eng.isText && eng.isDefault)
+        #expect(eng.label == "#1 eng subrip \"English\"")
+        #expect(info.subtitleStreams[1].codec == "ass" && info.subtitleStreams[1].isText)
+        #expect(info.subtitleStreams[2].isText == false)
+        #expect(info.subtitleStreams[2].label.contains("not WebVTT"))
+    }
+}
+
+@Suite struct SubtitleSelectionTests {
+    let info: MediaInfo
+
+    init() throws {
+        let json = """
+        {"streams":[
+          {"index":0,"codec_type":"video","codec_name":"h264","width":640,"height":360,"pix_fmt":"yuv420p"},
+          {"index":1,"codec_type":"subtitle","codec_name":"subrip","tags":{"language":"eng"},"disposition":{"default":1}},
+          {"index":2,"codec_type":"subtitle","codec_name":"ass","tags":{"language":"jpn"}},
+          {"index":3,"codec_type":"subtitle","codec_name":"hdmv_pgs_subtitle","tags":{"language":"fre"}}
+        ],"format":{"format_name":"matroska,webm","duration":"10.0"}}
+        """
+        info = try MediaInfo.parse(ffprobeJSON: Data(json.utf8))
+    }
+
+    @Test func offResolvesToNil() throws {
+        #expect(try SubtitleSelection.off.resolve(in: info) == nil)
+    }
+
+    @Test func selectsByTrackAndLanguage() throws {
+        #expect(try SubtitleSelection.track(2).resolve(in: info)?.language == "jpn")
+        #expect(try SubtitleSelection.language("en").resolve(in: info)?.trackNumber == 1)
+    }
+
+    @Test func rejectsImageAndUnknown() {
+        #expect(throws: AirstarError.subtitleNotRenderable("#3 fre hdmv_pgs_subtitle (image, not WebVTT)")) {
+            try SubtitleSelection.track(3).resolve(in: info)
+        }
+        #expect(throws: AirstarError.noSubtitleTrackMatching("track 9")) {
+            try SubtitleSelection.track(9).resolve(in: info)
+        }
+        #expect(throws: AirstarError.noSubtitleTrackMatching("fre")) {
+            try SubtitleSelection.language("fre").resolve(in: info)
+        }
     }
 }
 
@@ -143,6 +202,103 @@ func fixture(_ name: String) throws -> Data {
         #expect(plan.summary == [
             "video: h264 640x360 -> copy",
             "audio: #1 eng ac3 6ch \"English 5.1\" -> aac 2ch 192 kbps",
+            "subtitles: off",
         ])
+    }
+
+    @Test func softSubtitlesKeepVideoCopyAndUpdateSummary() throws {
+        let json = """
+        {"streams":[
+          {"index":0,"codec_type":"video","codec_name":"h264","width":640,"height":360,"pix_fmt":"yuv420p","avg_frame_rate":"24/1"},
+          {"index":1,"codec_type":"audio","codec_name":"aac","channels":2,"tags":{"language":"eng"},"disposition":{"default":1}},
+          {"index":2,"codec_type":"subtitle","codec_name":"subrip","tags":{"language":"eng","title":"English"}}
+        ],"format":{"format_name":"matroska,webm","duration":"10.0"}}
+        """
+        let info = try MediaInfo.parse(ffprobeJSON: Data(json.utf8))
+        let plan = try TranscodePlanner.plan(for: info, subtitle: .track(1), capabilities: .local)
+        #expect(plan.videoAction == .copy(tagAsHVC1: false))
+        #expect(plan.subtitle?.index == 2)
+        let args = plan.ffmpegArguments(
+            input: URL(fileURLWithPath: "/Movies/My Film.mkv"),
+            outputDirectory: URL(fileURLWithPath: "/tmp/out")
+        )
+        #expect(!args.contains("-vf"))
+        #expect(plan.summary.contains { $0.contains("soft WebVTT") })
+    }
+
+    @Test func softSubtitlePlaylistsReferenceWebVTT() {
+        let sub = SubtitleStreamInfo(
+            index: 3, trackNumber: 1, codec: "subrip", language: "eng",
+            title: "English", isDefault: true, isText: true
+        )
+        let master = SoftSubtitles.masterPlaylist(subtitle: sub)
+        #expect(master.contains("TYPE=SUBTITLES"))
+        #expect(master.contains("URI=\"subs.m3u8\""))
+        #expect(master.contains("index.m3u8"))
+        let vtt = SoftSubtitles.vttPlaylist(durationHint: 120)
+        #expect(vtt.contains("subs.vtt"))
+        #expect(vtt.contains("#EXT-X-ENDLIST"))
+        let extract = SoftSubtitles.extractArguments(
+            input: URL(fileURLWithPath: "/Movies/Blind Game (2026).mkv"),
+            streamIndex: 3,
+            output: URL(fileURLWithPath: "/tmp/subs.vtt")
+        )
+        #expect(!extract.contains("-ss"))
+        #expect(extract.contains("-i"))
+        #expect(extract.contains("0:3"))
+        #expect(extract.contains("webvtt"))
+        if let inputIndex = extract.firstIndex(of: "-i"), let mapIndex = extract.firstIndex(of: "-map") {
+            #expect(inputIndex < mapIndex)
+        }
+    }
+
+    @Test func alignWebVTTShiftsCuesOntoGenerationTimeline() {
+        let source = """
+        WEBVTT
+
+        1
+        00:00:00.000 --> 00:00:01.000
+        Early
+
+        overlap
+        00:00:04.000 --> 00:00:06.000 align:start
+        Overlap line
+
+        00:00:07.000 --> 00:00:08.000
+        Later
+        """
+        let aligned = SoftSubtitles.alignWebVTT(source, startAt: 5)
+        #expect(aligned.contains("X-TIMESTAMP-MAP=MPEGTS:0,LOCAL:00:00:00.000"))
+        #expect(!aligned.contains("Early"))
+        #expect(aligned.contains("overlap"))
+        #expect(aligned.contains("00:00:00.000 --> 00:00:01.000 align:start"))
+        #expect(aligned.contains("Overlap line"))
+        #expect(aligned.contains("00:00:02.000 --> 00:00:03.000"))
+        #expect(aligned.contains("Later"))
+    }
+
+    @Test func alignWebVTTKeepsSourceTimesAtStart() {
+        let source = """
+        WEBVTT
+
+        00:00.000 --> 00:01.000
+        Early
+        """
+        let aligned = SoftSubtitles.alignWebVTT(source, startAt: 0)
+        #expect(aligned.hasPrefix("WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:0,LOCAL:00:00:00.000\n"))
+        #expect(aligned.contains("00:00:00.000 --> 00:00:01.000"))
+        #expect(aligned.contains("Early"))
+    }
+
+    @Test func alignWebVTTDropsCueEndingAtStart() {
+        let source = """
+        WEBVTT
+
+        00:00:04.000 --> 00:00:05.000
+        Done
+        """
+        let aligned = SoftSubtitles.alignWebVTT(source, startAt: 5)
+        #expect(!aligned.contains("Done"))
+        #expect(aligned.contains("X-TIMESTAMP-MAP"))
     }
 }

@@ -8,7 +8,13 @@ public struct HLSGeneration: Sendable, Equatable {
     public let plan: TranscodePlan
 
     /// Path of the playlist relative to the packager's root, used to build the HTTP URL.
-    public var playlistPath: String { "gen-\(number)/\(HLSPackager.playlistName)" }
+    /// Soft subtitles use a multivariant `master.m3u8`; otherwise the media `index.m3u8`.
+    public var playlistPath: String {
+        if plan.subtitle != nil {
+            return "gen-\(number)/\(SoftSubtitles.masterPlaylistName)"
+        }
+        return "gen-\(number)/\(HLSPackager.playlistName)"
+    }
 }
 
 public struct PackagerProgress: Sendable, Equatable {
@@ -68,6 +74,23 @@ public actor HLSPackager {
         self.process = process
         self.stderrBuffer = collector
 
+        if let subtitle = plan.subtitle {
+            // Soft WebVTT beside the A/V playlist — no libass / `subtitles` filter required.
+            do {
+                try await SoftSubtitles.materialize(
+                    tools: tools,
+                    input: input,
+                    subtitle: subtitle,
+                    directory: directory,
+                    startAt: startOffset,
+                    durationHint: 36_000
+                )
+            } catch {
+                await stopProcess()
+                throw error
+            }
+        }
+
         let generation = HLSGeneration(number: generationCount, directory: directory, startOffset: startOffset, plan: plan)
         current = generation
         try await waitUntilReady(generation, process: process, collector: collector, timeout: readyTimeout)
@@ -80,6 +103,11 @@ public actor HLSPackager {
             return PackagerProgress(availableDuration: 0, isComplete: false)
         }
         return PackagerProgress(availableDuration: playlist.totalDuration, isComplete: playlist.isComplete)
+    }
+
+    /// Whether the current ffmpeg process is still running. Used by tests after a failed start.
+    func hasRunningProcess() -> Bool {
+        process?.isRunning == true
     }
 
     /// Error output if ffmpeg exited unsuccessfully.

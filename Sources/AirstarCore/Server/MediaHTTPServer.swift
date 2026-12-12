@@ -91,6 +91,9 @@ struct HLSHeadersMiddleware<Context: RequestContext>: RouterMiddleware {
         if path.hasSuffix(".m3u8") {
             response.headers[.contentType] = "application/vnd.apple.mpegurl"
             response.headers[.cacheControl] = "no-cache, no-store"
+        } else if path.hasSuffix(".vtt") {
+            response.headers[.contentType] = "text/vtt"
+            response.headers[.cacheControl] = "no-cache, no-store"
         } else if path.hasSuffix(".ts") {
             response.headers[.contentType] = "video/mp2t"
         } else if path.hasSuffix(".m4s") {

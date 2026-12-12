@@ -52,13 +52,22 @@ public struct TranscodePlan: Sendable, Equatable {
     public let videoAction: VideoAction
     public let audio: AudioStreamInfo?
     public let audioAction: AudioAction?
+    public let subtitle: SubtitleStreamInfo?
     public let segmentFormat: SegmentFormat
 
-    public init(video: VideoStreamInfo, videoAction: VideoAction, audio: AudioStreamInfo?, audioAction: AudioAction?, segmentFormat: SegmentFormat = .fmp4) {
+    public init(
+        video: VideoStreamInfo,
+        videoAction: VideoAction,
+        audio: AudioStreamInfo?,
+        audioAction: AudioAction?,
+        subtitle: SubtitleStreamInfo? = nil,
+        segmentFormat: SegmentFormat = .fmp4
+    ) {
         self.video = video
         self.videoAction = videoAction
         self.audio = audio
         self.audioAction = audioAction
+        self.subtitle = subtitle
         self.segmentFormat = segmentFormat
     }
 
@@ -141,6 +150,11 @@ public struct TranscodePlan: Sendable, Equatable {
         } else {
             lines.append("audio: none")
         }
+        if let subtitle {
+            lines.append("subtitles: \(subtitle.label) -> soft WebVTT")
+        } else {
+            lines.append("subtitles: off")
+        }
         return lines
     }
 }
@@ -152,10 +166,12 @@ public enum TranscodePlanner {
     public static func plan(
         for media: MediaInfo,
         audio selection: AudioSelection = .automatic,
+        subtitle subtitleSelection: SubtitleSelection = .off,
         capabilities: ReceiverCapabilities
     ) throws -> TranscodePlan {
         guard let video = media.primaryVideo else { throw AirstarError.noVideoStream }
         let audio = try selection.resolve(in: media)
+        let subtitle = try subtitleSelection.resolve(in: media)
         let videoAction = videoAction(for: video, capabilities: capabilities)
         let isHEVC: Bool
         if case .copy(true) = videoAction { isHEVC = true } else { isHEVC = false }
@@ -164,6 +180,7 @@ public enum TranscodePlanner {
             videoAction: videoAction,
             audio: audio,
             audioAction: audio.map(audioAction(for:)),
+            subtitle: subtitle,
             segmentFormat: isHEVC ? .fmp4 : capabilities.preferredSegmentFormat
         )
     }

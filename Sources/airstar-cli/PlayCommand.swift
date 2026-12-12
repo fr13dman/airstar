@@ -13,6 +13,7 @@ struct PlayCommand: AsyncParsableCommand {
     var file: String
 
     @OptionGroup var audio: AudioOptions
+    @OptionGroup var subtitles: SubtitleOptions
 
     func run() async throws {
         try await runOnMain()
@@ -32,8 +33,8 @@ struct PlayCommand: AsyncParsableCommand {
         do {
             try await server.start(host: "127.0.0.1")
             controller = try PlaybackController(
-                input: input, media: media, audio: audio.selection, capabilities: .local,
-                packager: packager, server: server, urlHost: "127.0.0.1", target: target
+                input: input, media: media, audio: audio.selection, subtitle: subtitles.selection,
+                capabilities: .local, packager: packager, server: server, urlHost: "127.0.0.1", target: target
             )
             print("Preparing \(input.lastPathComponent)…")
             try await controller.start()

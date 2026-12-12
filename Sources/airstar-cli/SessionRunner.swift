@@ -59,9 +59,10 @@ final class SessionRunner {
 
     private func render(_ snapshot: PlayerSnapshot) {
         guard !finishing else { return }
-        let line = StatusFormatter.line(snapshot)
+        let columns = max(40, TerminalInput.columns)
+        let line = StatusFormatter.line(snapshot, columns: columns)
         if TerminalInput.isInteractive {
-            let width = max(20, TerminalInput.columns - 1)
+            let width = max(20, columns - 1)
             let clipped = line.count > width ? String(line.prefix(width - 1)) + "…" : line
             FileHandle.standardOutput.write(Data("\r\u{1B}[2K\(clipped)".utf8))
         } else if Date().timeIntervalSince(lastPlainPrint) >= 5 {

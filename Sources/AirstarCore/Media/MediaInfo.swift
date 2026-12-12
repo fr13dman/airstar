@@ -28,13 +28,36 @@ public struct AudioStreamInfo: Sendable, Equatable {
     }
 }
 
+public struct SubtitleStreamInfo: Sendable, Equatable {
+    public let index: Int
+    /// 1-based position among subtitle tracks, as shown to users.
+    public let trackNumber: Int
+    public let codec: String
+    public let language: String?
+    public let title: String?
+    public let isDefault: Bool
+    /// Text codecs can be extracted to WebVTT; image-based tracks cannot.
+    public let isText: Bool
+
+    public var label: String {
+        var parts = ["#\(trackNumber)", language ?? "und", codec]
+        if !isText { parts.append("(image, not WebVTT)") }
+        if let title { parts.append("\"\(title)\"") }
+        return parts.joined(separator: " ")
+    }
+}
+
 public struct MediaInfo: Sendable, Equatable {
     public let container: String
     public let duration: Double
     public let videoStreams: [VideoStreamInfo]
     public let audioStreams: [AudioStreamInfo]
+    public let subtitleStreams: [SubtitleStreamInfo]
 
     public var primaryVideo: VideoStreamInfo? { videoStreams.first }
+
+    /// Text subtitle tracks that can be served as WebVTT.
+    public var textSubtitles: [SubtitleStreamInfo] { subtitleStreams.filter(\.isText) }
 }
 
 /// Which audio track to play.
@@ -63,6 +86,35 @@ public enum AudioSelection: Sendable, Equatable {
     }
 }
 
+/// Which subtitle track to show as soft WebVTT (default is off).
+public enum SubtitleSelection: Sendable, Equatable {
+    case off
+    case track(Int)
+    case language(String)
+
+    public func resolve(in media: MediaInfo) throws -> SubtitleStreamInfo? {
+        switch self {
+        case .off:
+            return nil
+        case .track(let number):
+            guard let track = media.subtitleStreams.first(where: { $0.trackNumber == number }) else {
+                throw AirstarError.noSubtitleTrackMatching("track \(number)")
+            }
+            guard track.isText else {
+                throw AirstarError.subtitleNotRenderable(track.label)
+            }
+            return track
+        case .language(let code):
+            let wanted = code.lowercased()
+            let textTracks = media.textSubtitles
+            guard let track = textTracks.first(where: { ($0.language?.lowercased()).map { $0 == wanted || $0.hasPrefix(wanted) } ?? false }) else {
+                throw AirstarError.noSubtitleTrackMatching(code)
+            }
+            return track
+        }
+    }
+}
+
 // MARK: - ffprobe JSON decoding
 
 extension MediaInfo {
@@ -76,6 +128,7 @@ extension MediaInfo {
         }
         var videos: [VideoStreamInfo] = []
         var audios: [AudioStreamInfo] = []
+        var subtitles: [SubtitleStreamInfo] = []
         for stream in probe.streams {
             switch stream.codec_type {
             case "video":
@@ -100,6 +153,17 @@ extension MediaInfo {
                     title: stream.tags?["title"] ?? stream.tags?["TITLE"],
                     isDefault: stream.disposition?["default"] == 1
                 ))
+            case "subtitle":
+                let codec = stream.codec_name ?? "unknown"
+                subtitles.append(SubtitleStreamInfo(
+                    index: stream.index,
+                    trackNumber: subtitles.count + 1,
+                    codec: codec,
+                    language: stream.tags?["language"] ?? stream.tags?["LANGUAGE"],
+                    title: stream.tags?["title"] ?? stream.tags?["TITLE"],
+                    isDefault: stream.disposition?["default"] == 1,
+                    isText: Self.isTextSubtitleCodec(codec)
+                ))
             default:
                 continue
             }
@@ -109,7 +173,8 @@ extension MediaInfo {
             container: probe.format.format_name ?? "unknown",
             duration: duration,
             videoStreams: videos,
-            audioStreams: audios
+            audioStreams: audios,
+            subtitleStreams: subtitles
         )
     }
 
@@ -119,6 +184,24 @@ extension MediaInfo {
             return d == 0 ? nil : n / d
         }
         return Double(text)
+    }
+
+    static let textSubtitleCodecs: Set<String> = [
+        "subrip", "srt", "ass", "ssa", "webvtt", "mov_text", "text",
+        "hdmv_text_subtitle", "microdvd", "jacosub", "sami", "realtext",
+        "subviewer", "subviewer1", "mpl2", "vplayer", "pjs", "stl", "ttml",
+    ]
+
+    static let imageSubtitleCodecs: Set<String> = [
+        "hdmv_pgs_subtitle", "dvd_subtitle", "dvdsub", "pgssub", "xsub", "dvb_subtitle",
+    ]
+
+    static func isTextSubtitleCodec(_ codec: String) -> Bool {
+        let lower = codec.lowercased()
+        if textSubtitleCodecs.contains(lower) { return true }
+        if imageSubtitleCodecs.contains(lower) { return false }
+        // Unknown subtitle codecs: treat as not renderable so we do not promise WebVTT.
+        return false
     }
 }
 

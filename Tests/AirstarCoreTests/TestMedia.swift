@@ -29,6 +29,40 @@ enum TestMedia {
         return out
     }
 
+    /// 10 s H.264 + AAC with one English SRT track: Early at 0–1 s, Overlap at 4–6 s, Later at 7–8 s.
+    static func h264WithTextSubtitles(in dir: URL, seconds: Int = 10) async throws -> URL {
+        let srt = dir.appendingPathComponent("subs.srt")
+        let text = """
+        1
+        00:00:00,000 --> 00:00:01,000
+        Early
+
+        2
+        00:00:04,000 --> 00:00:06,000
+        Overlap
+
+        3
+        00:00:07,000 --> 00:00:08,000
+        Later
+
+        """
+        try text.write(to: srt, atomically: true, encoding: .utf8)
+        let out = dir.appendingPathComponent("h264_subs.mkv")
+        try await ffmpeg([
+            "-f", "lavfi", "-i", "testsrc=size=320x180:rate=24:duration=\(seconds)",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=\(seconds)",
+            "-i", srt.path,
+            "-map", "0:v", "-map", "1:a", "-map", "2:s",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "24",
+            "-c:a", "aac",
+            "-c:s", "srt",
+            "-metadata:s:s:0", "language=eng",
+            "-metadata:s:s:0", "title=English",
+            out.path,
+        ])
+        return out
+    }
+
     /// 3 s VP9 + Opus file that must be fully transcoded.
     static func vp9Opus(in dir: URL) async throws -> URL {
         let out = dir.appendingPathComponent("vp9_opus.mkv")

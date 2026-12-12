@@ -148,6 +148,48 @@ import Testing
         #expect(receiver.protocolName == "Google Cast")
     }
 
+    @Test func candidatesForAutoDedupPreferCastAndSkipAudioOnly() {
+        let list = MediaReceiver.candidates(
+            airPlay: [Self.airPlayTV, Self.nebula],
+            googleCast: [Self.castTV, Self.speaker],
+            via: .auto
+        )
+        #expect(list.map(\.name) == ["Living Room TV", "Nebula-21708A"])
+        #expect(list[0].protocolName == "Google Cast")
+        #expect(list[1].protocolName == "AirPlay")
+        #expect(list[0].pickerLabel.contains("[Google Cast]"))
+    }
+
+    @Test func candidatesSkipAirPlayWithoutHLSVideo() {
+        let speaker = AirPlayDevice(name: "Speaker", txt: ["features": "0x445F8A00,0x1C340"])
+        #expect(!speaker.supportsHLSVideo)
+        let airPlayOnly = MediaReceiver.candidates(
+            airPlay: [speaker, Self.nebula], googleCast: [], via: .airplay
+        )
+        #expect(airPlayOnly.map(\.name) == ["Nebula-21708A"])
+        let automatic = MediaReceiver.candidates(airPlay: [speaker], googleCast: [], via: .auto)
+        #expect(automatic.isEmpty)
+    }
+
+    @Test func preferringGoogleCastKeepsAirPlayLabelWithoutHost() async {
+        let receiver = MediaReceiver.airPlay(Self.nebula)
+        let resolved = await receiver.preferringGoogleCast(probeTimeout: 0.2)
+        #expect(resolved.protocolName == "AirPlay")
+        #expect(resolved.pickerLabel.contains("[AirPlay]"))
+        #expect(resolved.name == "Nebula-21708A")
+    }
+
+    @Test func candidatesRespectExplicitProtocol() {
+        let castOnly = MediaReceiver.candidates(
+            airPlay: [Self.airPlayTV, Self.nebula], googleCast: [Self.castTV, Self.speaker], via: .googlecast
+        )
+        #expect(castOnly.map(\.name) == ["Living Room TV"])
+        let airPlayOnly = MediaReceiver.candidates(
+            airPlay: [Self.airPlayTV], googleCast: [Self.castTV], via: .airplay
+        )
+        #expect(airPlayOnly.map(\.protocolName) == ["AirPlay"])
+    }
+
     @Test func castPortProbe() async throws {
         let receiver = try MockCastReceiver()
         let port = try await receiver.start()
