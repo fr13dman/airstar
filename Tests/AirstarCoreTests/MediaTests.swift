@@ -189,7 +189,9 @@ func fixture(_ name: String) throws -> Data {
         let out = URL(fileURLWithPath: "/tmp/out")
         let args = plan.ffmpegArguments(input: URL(fileURLWithPath: "/m/movie.mkv"), outputDirectory: out, startAt: 90.5)
         let joined = args.joined(separator: " ")
-        #expect(joined.contains("-ss 90.500 -i /m/movie.mkv"))
+        // Mixed copy/transcode: disable accurate seek so audio is not trimmed to -ss while
+        // copied video keeps the extra from the previous keyframe (ffmpeg -accurate_seek).
+        #expect(joined.contains("-noaccurate_seek -ss 90.500 -i /m/movie.mkv"))
         #expect(joined.contains("-map 0:0 -map 0:1"))
         #expect(joined.contains("-c:v copy -tag:v hvc1"))
         #expect(joined.contains("-c:a aac -ac 1 -b:a 192k"))
@@ -206,6 +208,20 @@ func fixture(_ name: String) throws -> Data {
         let joined = args.joined(separator: " ")
         #expect(joined.contains("-c:v h264_videotoolbox"))
         #expect(joined.contains("-g 96"))
+        #expect(!args.contains("-noaccurate_seek"))
+    }
+
+    @Test func ffmpegArgumentsForTranscodePlanKeepAccurateSeek() throws {
+        let info = try MediaInfo.parse(ffprobeJSON: fixture("vp9_opus"))
+        let plan = try TranscodePlanner.plan(for: info, capabilities: .local)
+        let args = plan.ffmpegArguments(
+            input: URL(fileURLWithPath: "/m/a.mkv"),
+            outputDirectory: URL(fileURLWithPath: "/tmp/o"),
+            startAt: 6
+        )
+        let joined = args.joined(separator: " ")
+        #expect(joined.contains("-ss 6.000 -i /m/a.mkv"))
+        #expect(!args.contains("-noaccurate_seek"))
     }
 
     @Test func summaryDescribesEachStream() throws {
