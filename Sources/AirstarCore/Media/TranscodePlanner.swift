@@ -77,6 +77,13 @@ public struct TranscodePlan: Sendable, Equatable {
     public func ffmpegArguments(input: URL, outputDirectory: URL, startAt: Double = 0) -> [String] {
         var args = ["-hide_banner", "-nostdin", "-loglevel", "error", "-y"]
         if startAt > 0 {
+            // Input -ss seeks to the previous keyframe. Accurate seek (the default) then
+            // discards that extra only on transcoded streams, so copied video starts earlier
+            // than transcoded audio and pause/seek show A/V lag. ffmpeg documents
+            // -noaccurate_seek for mixed copy/transcode: https://ffmpeg.org/ffmpeg-all.html
+            if mixesCopyAndTranscode {
+                args.append("-noaccurate_seek")
+            }
             args += ["-ss", String(format: "%.3f", startAt)]
         }
         args += ["-i", input.path, "-map", "0:\(video.index)"]
@@ -128,6 +135,22 @@ public struct TranscodePlan: Sendable, Equatable {
         }
         args.append(outputDirectory.appendingPathComponent(HLSPackager.playlistName).path)
         return args
+    }
+
+    /// True when one mapped stream is copied and another is transcoded.
+    var mixesCopyAndTranscode: Bool {
+        let videoCopied: Bool
+        switch videoAction {
+        case .copy: videoCopied = true
+        case .transcodeH264: videoCopied = false
+        }
+        guard let audioAction else { return false }
+        let audioCopied: Bool
+        switch audioAction {
+        case .copy: audioCopied = true
+        case .transcodeAAC: audioCopied = false
+        }
+        return videoCopied != audioCopied
     }
 
     /// One line per stream for `airstar-cli info` and the status line.
