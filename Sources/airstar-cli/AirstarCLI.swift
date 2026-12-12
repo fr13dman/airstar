@@ -1,3 +1,4 @@
+import AirstarCore
 import ArgumentParser
 import Foundation
 
@@ -6,6 +7,7 @@ struct AirstarCLI: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "airstar-cli",
         abstract: "Play MKV files locally or stream them to AirPlay TVs.",
+        discussion: AirstarHelp.rootDiscussion,
         version: "0.1.0",
         subcommands: [DevicesCommand.self, InfoCommand.self, PlayCommand.self, CastCommand.self, PairCommand.self]
     )

@@ -5,7 +5,8 @@ import Foundation
 struct CastCommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "cast",
-        abstract: "Stream a media file to a TV over Google Cast or AirPlay."
+        abstract: "Stream a media file to a TV over Google Cast or AirPlay.",
+        discussion: AirstarHelp.castDiscussion
     )
 
     @Argument(help: "Path to an MKV (or any ffmpeg-readable) file.", completion: .file())
@@ -79,7 +80,11 @@ struct CastCommand: AsyncParsableCommand {
         }
         print("Connecting to \(receiver.name) over \(receiver.protocolName)…")
 
-        let connection = try await connect(receiver, title: input.deletingPathExtension().lastPathComponent)
+        let connection = try await connect(
+            receiver,
+            title: input.deletingPathExtension().lastPathComponent,
+            duration: media.duration
+        )
         let packager = try HLSPackager(input: input, tools: tools)
         let server = MediaHTTPServer(root: packager.root)
         let controller: PlaybackController
@@ -110,7 +115,7 @@ struct CastCommand: AsyncParsableCommand {
         }
     }
 
-    private func connect(_ receiver: MediaReceiver, title: String) async throws -> Connection {
+    private func connect(_ receiver: MediaReceiver, title: String, duration: Double) async throws -> Connection {
         switch receiver {
         case .airPlay(let tv):
             guard tv.supportsHLSVideo else { throw AirstarError.deviceLacksVideoSupport(tv.name) }
@@ -134,7 +139,7 @@ struct CastCommand: AsyncParsableCommand {
                 throw AirstarError.connectionFailed("could not determine this Mac's address on \(tv.name)'s network")
             }
             return Connection(
-                target: CastTarget(client: client, displayName: tv.name, title: title),
+                target: CastTarget(client: client, displayName: tv.name, title: title, duration: duration),
                 capabilities: .googleCast(forceH264: forceH264, segmentFormat: segmentFormat),
                 host: host,
                 close: { await client.close() }
