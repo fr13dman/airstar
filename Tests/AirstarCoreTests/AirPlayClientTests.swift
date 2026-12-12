@@ -128,6 +128,8 @@ import Testing
         receiver.dropConnections()
         try await Task.sleep(nanoseconds: 200_000_000)
 
+        await #expect(throws: AirstarError.self) { try await target.seek(to: 12) }
+        try await target.recover()
         try await target.seek(to: 12)
         let plays = receiver.received.filter { $0.path == "/play" }
         #expect(plays.count >= 2)

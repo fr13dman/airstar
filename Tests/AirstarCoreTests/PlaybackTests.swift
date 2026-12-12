@@ -406,7 +406,7 @@ struct PlaybackControllerTests {
 
         target.failSeekWithConnectionError = true
         _ = await controller.handle(.seek(5))
-        #expect(target.calls.contains("recover"))
+        #expect(target.calls.filter { $0 == "recover" } == ["recover"])
         #expect(target.calls.contains("seek 6"))
         #expect(await controller.snapshot().message?.contains("Connection failed") != true)
         await controller.shutdown()
