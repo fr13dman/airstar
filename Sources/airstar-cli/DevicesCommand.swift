@@ -5,7 +5,8 @@ import Foundation
 struct DevicesCommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "devices",
-        abstract: "List AirPlay and Google Cast receivers on the local network."
+        abstract: "List AirPlay and Google Cast receivers on the local network.",
+        discussion: AirstarHelp.devicesDiscussion
     )
 
     @Option(help: "Seconds to browse for receivers.")

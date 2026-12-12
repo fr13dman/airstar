@@ -203,6 +203,9 @@ final class FakeTarget: PlaybackTarget, @unchecked Sendable {
     private var _loaded: [URL] = []
     var statusToReport = TargetStatus(position: 0, isPlaying: true, isReady: true)
     var acceptsVolume = true
+    var restartsOnSeek = false
+    var failSeekWithConnectionError = false
+    var recoveries = 0
 
     var calls: [String] { lock.withLock { _calls } }
     var loaded: [URL] { lock.withLock { _loaded } }
@@ -219,7 +222,17 @@ final class FakeTarget: PlaybackTarget, @unchecked Sendable {
     }
     func play() async throws { record("play") }
     func pause() async throws { record("pause") }
-    func seek(to seconds: Double) async throws { record("seek \(Int(seconds))") }
+    func seek(to seconds: Double) async throws {
+        if failSeekWithConnectionError {
+            failSeekWithConnectionError = false
+            throw AirstarError.connectionFailed("Cast connection closed")
+        }
+        record("seek \(Int(seconds))")
+    }
+    func recover() async throws {
+        lock.withLock { recoveries += 1 }
+        record("recover")
+    }
     func setVolume(_ fraction: Double) async throws -> Bool {
         record(String(format: "volume %.1f", fraction))
         return acceptsVolume
@@ -356,6 +369,46 @@ struct PlaybackControllerTests {
         _ = await controller.handle(.cycleSubtitle)
         #expect(await controller.snapshot().message == "No text subtitle tracks")
         #expect(await controller.snapshot().subtitleLabel == "off")
+        await controller.shutdown()
+    }
+
+    @Test func castStyleSeekRestartsTheStreamAtTheTarget() async throws {
+        let dir = try TestMedia.makeDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let target = FakeTarget()
+        target.restartsOnSeek = true
+        let (controller, _) = try await makeController(target: target, dir: dir)
+        try await controller.start()
+        target.statusToReport = TargetStatus(position: 1, isPlaying: true, isReady: true)
+        _ = await controller.tick()
+        for _ in 0..<100 where !(await packagerComplete(controller)) {
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+
+        _ = await controller.handle(.seek(5))
+        #expect(!target.calls.contains { $0.hasPrefix("seek ") })
+        #expect(target.loaded.count == 2)
+        #expect(await controller.generation?.startOffset == 6)
+        await controller.shutdown()
+    }
+
+    @Test func seekReconnectsAfterConnectionFailed() async throws {
+        let dir = try TestMedia.makeDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let target = FakeTarget()
+        let (controller, _) = try await makeController(target: target, dir: dir)
+        try await controller.start()
+        target.statusToReport = TargetStatus(position: 1, isPlaying: true, isReady: true)
+        _ = await controller.tick()
+        for _ in 0..<100 where !(await packagerComplete(controller)) {
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+
+        target.failSeekWithConnectionError = true
+        _ = await controller.handle(.seek(5))
+        #expect(target.calls.contains("recover"))
+        #expect(target.calls.contains("seek 6"))
+        #expect(await controller.snapshot().message?.contains("Connection failed") != true)
         await controller.shutdown()
     }
 

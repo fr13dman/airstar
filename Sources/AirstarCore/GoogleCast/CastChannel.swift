@@ -14,7 +14,10 @@ public actor CastChannel {
     public static let senderID = "sender-0"
     public static let platformReceiverID = "receiver-0"
 
-    let connection: NWConnection
+    let endpoint: NWEndpoint
+    let useTLS: Bool
+    private var connection: NWConnection
+    private var connectionGeneration = 0
     private var parser = CastFrameParser()
     private var nextRequestID = 1
     private var pending: [Int: CheckedContinuation<JSONObject, Error>] = [:]
@@ -25,6 +28,8 @@ public actor CastChannel {
 
     /// `useTLS` is false only for tests against a plain-TCP mock receiver.
     public init(endpoint: NWEndpoint, useTLS: Bool = true) {
+        self.endpoint = endpoint
+        self.useTLS = useTLS
         connection = NWConnection(to: endpoint, using: Self.parameters(useTLS: useTLS))
     }
 
@@ -32,6 +37,10 @@ public actor CastChannel {
         let tcp = NWProtocolTCP.Options()
         tcp.noDelay = true
         tcp.connectionTimeout = 10
+        tcp.enableKeepalive = true
+        tcp.keepaliveIdle = 15
+        tcp.keepaliveInterval = 5
+        tcp.keepaliveCount = 3
         var tls: NWProtocolTLS.Options?
         if useTLS {
             let options = NWProtocolTLS.Options()
@@ -73,9 +82,27 @@ public actor CastChannel {
                 once.run { continuation.resume(throwing: AirstarError.timeout("connection to Cast device")) }
             }
         }
-        receiveLoop()
+        receiveLoop(on: connection, generation: connectionGeneration)
         try await send(CastNamespace.connection, to: Self.platformReceiverID, ["type": "CONNECT"])
         startHeartbeat()
+    }
+
+    /// Opens a fresh socket after the previous Cast connection closed.
+    public func reconnect(timeout: Double = 10) async throws {
+        heartbeatTask?.cancel()
+        heartbeatTask = nil
+        for (_, continuation) in pending {
+            continuation.resume(throwing: AirstarError.connectionFailed("Cast connection closed"))
+        }
+        pending.removeAll()
+        let old = connection
+        connectionGeneration += 1
+        old.cancel()
+        closed = false
+        parser = CastFrameParser()
+        nextRequestID = 1
+        connection = NWConnection(to: endpoint, using: Self.parameters(useTLS: useTLS))
+        try await connect(timeout: timeout)
     }
 
     public var localHost: String? {
@@ -87,6 +114,7 @@ public actor CastChannel {
 
     /// Sends a message that expects no reply.
     public func send(_ namespace: String, to destination: String, _ payload: [String: Any]) async throws {
+        if closed { throw AirstarError.connectionFailed("Cast connection closed") }
         let message = CastMessage(
             sourceID: Self.senderID, destinationID: destination, namespace: namespace,
             payloadUTF8: try JSONObject(payload).encodedString()
@@ -133,16 +161,23 @@ public actor CastChannel {
     }
 
     private func startHeartbeat() {
+        heartbeatTask?.cancel()
         heartbeatTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 5_000_000_000)
                 guard let self else { return }
-                try? await self.send(CastNamespace.heartbeat, to: Self.platformReceiverID, ["type": "PING"])
+                do {
+                    try await self.send(CastNamespace.heartbeat, to: Self.platformReceiverID, ["type": "PING"])
+                } catch {
+                    await self.close()
+                    return
+                }
             }
         }
     }
 
     private func write(_ data: Data) async throws {
+        if closed { throw AirstarError.connectionFailed("Cast connection closed") }
         let connection = self.connection
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             connection.send(content: data, completion: .contentProcessed { error in
@@ -155,23 +190,29 @@ public actor CastChannel {
         }
     }
 
-    private nonisolated func receiveLoop() {
+    private nonisolated func receiveLoop(on connection: NWConnection, generation: Int) {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] data, _, isComplete, error in
             guard let self else { return }
             Task {
                 if let data, !data.isEmpty {
-                    await self.handle(data)
+                    await self.handle(data, generation: generation)
                 }
                 if error != nil || isComplete {
-                    await self.close()
+                    await self.closeIfCurrent(generation)
                 } else {
-                    self.receiveLoop()
+                    self.receiveLoop(on: connection, generation: generation)
                 }
             }
         }
     }
 
-    private func handle(_ data: Data) async {
+    private func closeIfCurrent(_ generation: Int) {
+        guard generation == connectionGeneration else { return }
+        close()
+    }
+
+    private func handle(_ data: Data, generation: Int) async {
+        guard generation == connectionGeneration else { return }
         parser.append(data)
         do {
             while let message = try parser.next() {
@@ -191,6 +232,7 @@ public actor CastChannel {
         }
         if message.namespace == CastNamespace.connection, json.type == "CLOSE" {
             unsolicitedHandler?(message.namespace, json)
+            close()
             return
         }
         if let id = json.requestID, id != 0, let continuation = pending.removeValue(forKey: id) {

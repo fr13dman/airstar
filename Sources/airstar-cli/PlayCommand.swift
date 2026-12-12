@@ -6,7 +6,8 @@ import Foundation
 struct PlayCommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "play",
-        abstract: "Play a media file in a window on this Mac."
+        abstract: "Play a media file in a window on this Mac.",
+        discussion: AirstarHelp.playDiscussion
     )
 
     @Argument(help: "Path to an MKV (or any ffmpeg-readable) file.", completion: .file())

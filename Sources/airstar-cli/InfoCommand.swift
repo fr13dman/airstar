@@ -5,7 +5,8 @@ import Foundation
 struct InfoCommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "info",
-        abstract: "Show streams in a media file and how they would be streamed."
+        abstract: "Show streams in a media file and how they would be streamed.",
+        discussion: AirstarHelp.infoDiscussion
     )
 
     @Argument(help: "Path to an MKV (or any ffmpeg-readable) file.", completion: .file())

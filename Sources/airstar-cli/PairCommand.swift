@@ -5,7 +5,8 @@ import Foundation
 struct PairCommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "pair",
-        abstract: "Pair with an AirPlay 2 TV using the PIN it shows on screen."
+        abstract: "Pair with an AirPlay 2 TV using the PIN it shows on screen.",
+        discussion: AirstarHelp.pairDiscussion
     )
 
     @Argument(help: "Receiver name, name fragment or device ID (see `devices`).")

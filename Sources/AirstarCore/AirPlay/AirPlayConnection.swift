@@ -4,13 +4,15 @@ import Network
 /// A TCP connection to a receiver carrying HTTP/RTSP messages, optionally HAP-encrypted.
 /// Requests are strictly serialized: each waits for its response before the next is sent.
 public actor AirPlayConnection {
-    let connection: NWConnection
+    let endpoint: NWEndpoint
+    private var connection: NWConnection
     private var session: HAPSession?
     private var parser = HTTPMessageParser()
     private var busy = false
     private var waiters: [CheckedContinuation<Void, Never>] = []
 
     public init(endpoint: NWEndpoint) {
+        self.endpoint = endpoint
         connection = NWConnection(to: endpoint, using: AirPlayDevice.tcpParameters())
     }
 
@@ -96,6 +98,16 @@ public actor AirPlayConnection {
 
     public func close() {
         connection.cancel()
+    }
+
+    /// Replaces a cancelled or dropped socket so the client can authenticate again.
+    public func reconnect(timeout: Double = 10) async throws {
+        connection.cancel()
+        session = nil
+        parser = HTTPMessageParser()
+        busy = false
+        connection = NWConnection(to: endpoint, using: AirPlayDevice.tcpParameters())
+        try await connect(timeout: timeout)
     }
 
     static let debugEnabled = ProcessInfo.processInfo.environment["AIRSTAR_DEBUG"] != nil

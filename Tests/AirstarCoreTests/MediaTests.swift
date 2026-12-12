@@ -7,6 +7,18 @@ func fixture(_ name: String) throws -> Data {
     return try Data(contentsOf: url)
 }
 
+@Suite struct AirstarHelpTests {
+    @Test func rootAndSubcommandHelpIncludeExamples() {
+        #expect(AirstarHelp.rootDiscussion.contains("airstar-cli cast movie.mkv -d \"Living Room\""))
+        #expect(AirstarHelp.rootDiscussion.contains("airstar-cli play movie.mkv --audio-lang eng --sub-lang eng"))
+        #expect(AirstarHelp.castDiscussion.contains("--via googlecast"))
+        #expect(AirstarHelp.devicesDiscussion.contains("airstar-cli devices --json"))
+        #expect(AirstarHelp.infoDiscussion.contains("airstar-cli info movie.mkv"))
+        #expect(AirstarHelp.playDiscussion.contains("--audio-track 2"))
+        #expect(AirstarHelp.pairDiscussion.contains("--forget"))
+    }
+}
+
 @Suite struct MediaInfoTests {
     @Test func parsesH264WithTwoAudioTracks() throws {
         let info = try MediaInfo.parse(ffprobeJSON: fixture("h264_ac3_aac"))

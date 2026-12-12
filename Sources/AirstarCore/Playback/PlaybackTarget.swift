@@ -32,6 +32,15 @@ public protocol PlaybackTarget: AnyObject, Sendable {
     func setVolume(_ fraction: Double) async throws -> Bool
     func status() async throws -> TargetStatus
     func stop() async
+    /// Restores a dropped control connection so later commands can be retried.
+    func recover() async throws
+    /// When true, seeks restart packaging at the target time instead of seeking inside the current stream.
+    var restartsOnSeek: Bool { get }
+}
+
+extension PlaybackTarget {
+    public func recover() async throws {}
+    public var restartsOnSeek: Bool { false }
 }
 
 /// Plays on an AirPlay receiver through `AirPlayClient`.
@@ -45,27 +54,30 @@ public final class AirPlayTarget: PlaybackTarget {
     }
 
     public func load(url: URL, segmentFormat: SegmentFormat) async throws {
-        try await client.play(url: url)
+        try await withRecovery { try await client.play(url: url) }
     }
 
     public func play() async throws {
-        try await client.setRate(1)
+        try await withRecovery { try await client.setRate(1) }
     }
 
     public func pause() async throws {
-        try await client.setRate(0)
+        try await withRecovery { try await client.setRate(0) }
     }
 
     public func seek(to seconds: Double) async throws {
-        try await client.scrub(to: seconds)
+        try await withRecovery { try await client.scrub(to: seconds) }
     }
 
     public func setVolume(_ fraction: Double) async throws -> Bool {
-        try await client.setVolume(fraction)
+        var accepted = false
+        try await withRecovery { accepted = try await client.setVolume(fraction) }
+        return accepted
     }
 
     public func status() async throws -> TargetStatus {
-        let info = try await client.playbackInfo()
+        var info = PlaybackInfo()
+        try await withRecovery { info = try await client.playbackInfo() }
         return TargetStatus(
             position: info.position ?? 0,
             isPlaying: (info.rate ?? 0) > 0,
@@ -75,8 +87,22 @@ public final class AirPlayTarget: PlaybackTarget {
         )
     }
 
+    private func withRecovery(_ operation: () async throws -> Void) async throws {
+        do {
+            try await operation()
+        } catch {
+            guard let error = error as? AirstarError, case .connectionFailed = error else { throw error }
+            try await recover()
+            try await operation()
+        }
+    }
+
     public func stop() async {
         await client.stop()
         await client.close()
+    }
+
+    public func recover() async throws {
+        try await client.reconnect()
     }
 }

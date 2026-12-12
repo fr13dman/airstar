@@ -48,6 +48,7 @@ public actor CastClient {
     private(set) var sessionID: String?
     private(set) var mediaSessionID: Int?
     private var lastStatus: CastMediaStatus?
+    private var lastLoad: (url: URL, segmentFormat: SegmentFormat, title: String, startTime: Double, duration: Double?)?
 
     public init(device: CastDevice, useTLS: Bool = true) {
         self.device = device
@@ -82,10 +83,13 @@ public actor CastClient {
     }
 
     /// Asks the receiver to load and play an HLS playlist.
-    public func load(url: URL, segmentFormat: SegmentFormat, title: String, startTime: Double = 0) async throws {
+    public func load(
+        url: URL, segmentFormat: SegmentFormat, title: String, startTime: Double = 0, duration: Double? = nil
+    ) async throws {
+        lastLoad = (url, segmentFormat, title, startTime, duration)
         let transport = try requireTransport()
         let reply = try await channel.request(CastNamespace.media, to: transport, Self.loadPayload(
-            url: url, segmentFormat: segmentFormat, title: title, startTime: startTime
+            url: url, segmentFormat: segmentFormat, title: title, startTime: startTime, duration: duration
         ), timeout: 30)
         try Self.check(reply, expecting: "MEDIA_STATUS", action: "load the stream")
         let status = CastMediaStatus.parse(reply)
@@ -97,7 +101,33 @@ public actor CastClient {
     public func pause() async throws { try await mediaCommand(["type": "PAUSE"]) }
 
     public func seek(to seconds: Double) async throws {
-        try await mediaCommand(["type": "SEEK", "currentTime": seconds, "resumeState": "PLAYBACK_START"])
+        // Omit resumeState so a seek keeps playing or paused, matching the Cast media protocol.
+        try await mediaCommand(["type": "SEEK", "currentTime": seconds])
+        if var load = lastLoad {
+            load.startTime = seconds
+            lastLoad = load
+        }
+    }
+
+    /// Reopens the control channel and rejoins the running media receiver after a drop.
+    public func reconnect() async throws {
+        try await channel.reconnect()
+        transportID = nil
+        sessionID = nil
+        mediaSessionID = nil
+        try await launch()
+        if let lastLoad {
+            let start = lastStatus?.currentTime ?? lastLoad.startTime
+            let wasPaused = lastStatus?.playerState == "PAUSED"
+            try await load(
+                url: lastLoad.url, segmentFormat: lastLoad.segmentFormat, title: lastLoad.title,
+                startTime: start, duration: lastLoad.duration
+            )
+            if wasPaused {
+                try await pause()
+            }
+        }
+        _ = try? await status()
     }
 
     public func status() async throws -> CastMediaStatus {
@@ -152,20 +182,26 @@ public actor CastClient {
         return transportID
     }
 
-    static func loadPayload(url: URL, segmentFormat: SegmentFormat, title: String, startTime: Double) -> [String: Any] {
-        [
+    static func loadPayload(
+        url: URL, segmentFormat: SegmentFormat, title: String, startTime: Double, duration: Double? = nil
+    ) -> [String: Any] {
+        var media: [String: Any] = [
+            "contentId": url.absoluteString,
+            "contentUrl": url.absoluteString,
+            "contentType": "application/x-mpegURL",
+            "streamType": "BUFFERED",
+            "hlsSegmentFormat": segmentFormat == .fmp4 ? "fmp4" : "ts",
+            "hlsVideoSegmentFormat": segmentFormat == .fmp4 ? "fmp4" : "mpeg2_ts",
+            "metadata": ["type": 0, "metadataType": 0, "title": title],
+        ]
+        if let duration, duration > 0, duration.isFinite {
+            media["duration"] = duration
+        }
+        return [
             "type": "LOAD",
             "autoplay": true,
             "currentTime": startTime,
-            "media": [
-                "contentId": url.absoluteString,
-                "contentUrl": url.absoluteString,
-                "contentType": "application/x-mpegURL",
-                "streamType": "BUFFERED",
-                "hlsSegmentFormat": segmentFormat == .fmp4 ? "fmp4" : "ts",
-                "hlsVideoSegmentFormat": segmentFormat == .fmp4 ? "fmp4" : "mpeg2_ts",
-                "metadata": ["type": 0, "metadataType": 0, "title": title],
-            ] as [String: Any],
+            "media": media,
         ]
     }
 

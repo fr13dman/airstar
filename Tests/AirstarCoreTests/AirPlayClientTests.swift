@@ -114,6 +114,30 @@ import Testing
         await client.close()
     }
 
+    @Test func seekRecoversAfterAirPlayConnectionDrop() async throws {
+        let receiver = try MockAirPlayReceiver()
+        let port = try await receiver.start()
+        defer { receiver.stop() }
+
+        let client = AirPlayClient(device: device(port: port, features: Self.v1Features), store: InMemoryPairingStore())
+        try await client.connect()
+        let target = AirPlayTarget(client: client, displayName: "Mock TV")
+        try await target.load(url: mediaURL, segmentFormat: .mpegts)
+        _ = try await target.status()
+
+        receiver.dropConnections()
+        try await Task.sleep(nanoseconds: 200_000_000)
+
+        try await target.seek(to: 12)
+        let plays = receiver.received.filter { $0.path == "/play" }
+        #expect(plays.count >= 2)
+        let recovered = try #require(plays.last)
+        let body = try #require(try PropertyListSerialization.propertyList(from: recovered.body, format: nil) as? [String: Any])
+        #expect(((body["Start-Position"] as? NSNumber)?.doubleValue ?? 0) > 0)
+        #expect(receiver.received.contains { $0.path.hasPrefix("/scrub?position=12") })
+        await target.stop()
+    }
+
     @Test func rejectedPlayIsReported() async throws {
         let receiver = try MockAirPlayReceiver()
         receiver.playStatus = 415

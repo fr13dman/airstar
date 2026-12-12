@@ -14,9 +14,12 @@ final class MockCastReceiver: @unchecked Sendable {
     let listener: NWListener
     private let lock = NSLock()
     private var _received: [Received] = []
+    private var connections: [NWConnection] = []
     private var playerState = "IDLE"
     private var currentTime = 0.0
     var failLoad = false
+    /// When true, SEEK is acknowledged but the reported position does not change.
+    var ignoreSeek = false
 
     var received: [Received] { lock.withLock { _received } }
     func types(in namespace: String) -> [String] { received.filter { $0.namespace == namespace }.map(\.type) }
@@ -44,11 +47,30 @@ final class MockCastReceiver: @unchecked Sendable {
 
     func stop() { listener.cancel() }
 
+    /// Drops every accepted client connection, simulating a receiver that closed the control socket.
+    func dropConnections() {
+        let current = lock.withLock { () -> [NWConnection] in
+            let current = connections
+            connections.removeAll()
+            return current
+        }
+        for connection in current { connection.cancel() }
+    }
+
+    /// Sends a Cast `CLOSE` on the virtual connection without dropping TCP.
+    func sendClose() {
+        let current = lock.withLock { connections }
+        for connection in current {
+            send(connection, from: "receiver-0", to: "sender-0", CastNamespace.connection, ["type": "CLOSE"])
+        }
+    }
+
     private final class ConnectionState: @unchecked Sendable {
         var parser = CastFrameParser()
     }
 
     private func serve(_ connection: NWConnection) {
+        lock.withLock { connections.append(connection) }
         let state = ConnectionState()
         connection.start(queue: .global())
         // Real receivers ping the sender too; the client must answer with PONG.
@@ -81,6 +103,8 @@ final class MockCastReceiver: @unchecked Sendable {
             self.send(connection, from: message.destinationID, to: message.sourceID, namespace, body)
         }
         switch (message.namespace, type) {
+        case (CastNamespace.heartbeat, "PING"):
+            send(connection, from: message.destinationID, to: message.sourceID, CastNamespace.heartbeat, ["type": "PONG"])
         case (CastNamespace.receiver, "LAUNCH"), (CastNamespace.receiver, "SET_VOLUME"), (CastNamespace.receiver, "GET_STATUS"):
             reply(CastNamespace.receiver, ["type": "RECEIVER_STATUS", "status": [
                 "applications": [["appId": CastClient.defaultMediaReceiverAppID, "sessionId": "session-1", "transportId": "transport-1"]],
@@ -103,7 +127,9 @@ final class MockCastReceiver: @unchecked Sendable {
             playerState = "PLAYING"
             reply(CastNamespace.media, mediaStatus())
         case (CastNamespace.media, "SEEK"):
-            currentTime = (json["currentTime"] as? NSNumber)?.doubleValue ?? 0
+            if !ignoreSeek {
+                currentTime = (json["currentTime"] as? NSNumber)?.doubleValue ?? 0
+            }
             reply(CastNamespace.media, mediaStatus())
         case (CastNamespace.media, "GET_STATUS"):
             reply(CastNamespace.media, mediaStatus())
